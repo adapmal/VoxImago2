@@ -38,7 +38,12 @@ def _identity_key(value):
 def parse_tags(text):
     if not text:
         return []
-    parts = text.split(',') if ',' in text else text.split()
+    stripped = str(text).strip()
+    if not stripped:
+        return []
+    if ',' not in stripped and is_old_filename_tag(stripped):
+        return [stripped]
+    parts = stripped.split(',') if ',' in stripped else stripped.split()
     result, seen = [], set()
     for part in parts:
         tag = part.strip()

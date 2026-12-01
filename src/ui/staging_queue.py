@@ -4,6 +4,7 @@ Permite acumular alterações em lote, visualizar o preview de modificações (D
 e realizar a execução segura no Google Drive e Banco de Dados.
 '''
 
+import html
 import os
 import time
 import logging
@@ -14,6 +15,7 @@ from PyQt6.QtWidgets import (
     QAbstractItemView, QPlainTextEdit, QProgressBar, QListView
 )
 from PyQt6.QtCore import Qt, QObject, pyqtSignal, QTimer, QThread
+from PyQt6.QtGui import QColor
 from src.utils.queue_store import QueueStore, atomic_json, validated_records
 from src.utils.config_manager import ConfigManager
 from src.utils.staging_schema import (
@@ -754,10 +756,19 @@ class StagingQueueDialog(QDialog):
                     self.list_progress.hide()
                     self.header_label.setText(
                         f"📋 Alterações Pendentes para Revisão ({len(self._list_items)} itens)")
+                    blocked_count = sum(
+                        1 for it in self._list_items
+                        if getattr(it, 'execution_state', 'pending') == 'blocked'
+                    )
                     self._list_items = ()
                     self._move_map = {}
-                    self.details_label.setText(getattr(self, '_context_report_message', '') or
-                                               "Selecione um item para ver o detalhamento da alteração.")
+                    default_hint = (
+                        f"<span style='color: #FF8A80; font-weight: bold;'>⛔ Há {blocked_count} item(ns) bloqueado(s) na fila.</span> "
+                        "Clique em um item acima para ver o motivo do bloqueio."
+                        if blocked_count > 0
+                        else "Selecione um item para ver o detalhamento da alteração."
+                    )
+                    self.details_label.setText(getattr(self, '_context_report_message', '') or default_hint)
                     self._set_list_controls_enabled(True)
                     return
                 self._append_list_row(self._list_position, self._list_items[self._list_position])
@@ -806,6 +817,15 @@ class StagingQueueDialog(QDialog):
             text += ' — ' + labels[state]
         list_item.setText(text)
         list_item.setToolTip(getattr(item, 'execution_message', ''))
+        state_colors = {
+            'blocked': '#FF8A80',
+            'uncertain': '#FFB74D',
+            'applying': '#FFB74D',
+            'local_applied': '#FFD54F',
+            'waiting_cloud': '#FFD54F',
+        }
+        if state in state_colors:
+            list_item.setForeground(QColor(state_colors[state]))
         list_item.setData(Qt.ItemDataRole.UserRole, item)
         self.list_widget.addItem(list_item)
 
@@ -816,6 +836,27 @@ class StagingQueueDialog(QDialog):
         if current:
             item = current.data(Qt.ItemDataRole.UserRole)
             if item:
+                # Banner destacado quando o item está bloqueado, incerto ou aguardando confirmação no Drive
+                state = getattr(item, 'execution_state', 'pending')
+                exec_msg = (getattr(item, 'execution_message', '') or '').strip()
+                status_banner = ""
+                if state != 'pending' or exec_msg:
+                    banner_meta = {
+                        'blocked': ('⛔ BLOQUEADO', '#FF6B6B', '#FFCDD2'),
+                        'uncertain': ('⚠️ RESULTADO INCERTO', '#FFA726', '#FFE0B2'),
+                        'applying': ('⚠️ RESULTADO A CONFERIR', '#FFA726', '#FFE0B2'),
+                        'local_applied': ('☁️ APLICADO LOCALMENTE', '#FFD54F', '#FFF9C4'),
+                        'waiting_cloud': ('☁️ AGUARDANDO DRIVE', '#FFD54F', '#FFF9C4'),
+                    }
+                    title, title_color, body_color = banner_meta.get(
+                        state, ('ℹ️ STATUS', '#64B5F6', '#E0E0E0')
+                    )
+                    reason_text = html.escape(exec_msg) if exec_msg else "Motivo não registrado; execute novamente ou confira o histórico."
+                    status_banner = (
+                        f"<span style='color: {title_color}; font-weight: bold;'>{title}:</span> "
+                        f"<span style='color: {body_color};'>{reason_text}</span><br><br>"
+                    )
+
                 # Checar se possui transferência posterior
                 subsequent_note = ""
                 if item.action_type != 'move':
@@ -823,45 +864,56 @@ class StagingQueueDialog(QDialog):
                     for it in self.queue.items:
                         if it.action_type == 'move':
                             if it.file_id == item.file_id or (it.path and os.path.normpath(it.path).lower() == lookup_key):
-                                dst_folder = os.path.normpath(os.path.dirname(it.new_value))
+                                dst_folder = html.escape(os.path.normpath(os.path.dirname(it.new_value)))
                                 subsequent_note = f"<br><br><span style='color: #17A2B8; font-weight: bold;'>📦 Transferência posterior:</span> Este arquivo foi movido na fila para a pasta: <b>{dst_folder}</b>"
                                 break
 
+                esc_name = html.escape(item.file_name or '')
+                esc_path = html.escape(item.path) if item.path else f"<i>(Somente Google Drive — ID: {html.escape(item.file_id or '')})</i>"
+                esc_old = html.escape(item.old_value or '')
+                esc_new = html.escape(item.new_value or '')
+
                 if item.action_type == 'move':
                     details = (
-                        f"<b>Arquivo:</b> {item.file_name}<br>"
-                        f"<b>Origem:</b> {item.old_value or item.path}<br>"
-                        f"<b>Destino:</b> {item.new_value}<br>"
+                        f"{status_banner}"
+                        f"<b>Arquivo:</b> {esc_name}<br>"
+                        f"<b>Origem:</b> {esc_old or esc_path}<br>"
+                        f"<b>Destino:</b> {esc_new}<br>"
                         f"<b>Ação:</b> 📦 Mover arquivo para nova pasta"
                     )
                 elif item.action_type == 'delete':
                     details = (
-                        f"<b>Arquivo:</b> {item.file_name}<br>"
-                        f"<b>Caminho:</b> {item.path}<br>"
+                        f"{status_banner}"
+                        f"<b>Arquivo:</b> {esc_name}<br>"
+                        f"<b>Caminho:</b> {esc_path}<br>"
                         f"<b>Ação:</b> 🗑️ Excluir arquivo do acervo"
                     )
                 elif item.action_type == 'create_folder':
-                    parent_dir = os.path.dirname(item.new_value or item.path)
+                    parent_dir = html.escape(os.path.dirname(item.new_value or item.path))
                     details = (
-                        f"<b>Nome da Nova Pasta:</b> {item.file_name}<br>"
+                        f"{status_banner}"
+                        f"<b>Nome da Nova Pasta:</b> {esc_name}<br>"
                         f"<b>Pasta Pai (Local):</b> {parent_dir}<br>"
-                        f"<b>Caminho Completo:</b> {item.new_value or item.path}<br>"
+                        f"<b>Caminho Completo:</b> {esc_new or esc_path}<br>"
                         f"<b>Ação:</b> 📁🟢 Criar Nova Pasta no Google Drive e no Disco"
                     )
                 elif item.action_type == 'rename':
                     details = (
-                        f"<b>Arquivo Original:</b> {item.old_value or item.file_name}<br>"
-                        f"<b>Novo Nome:</b> {item.new_value}<br>"
-                        f"<b>Caminho:</b> {item.path}<br>"
+                        f"{status_banner}"
+                        f"<b>Arquivo Original:</b> {esc_old or esc_name}<br>"
+                        f"<b>Novo Nome:</b> {esc_new}<br>"
+                        f"<b>Caminho:</b> {esc_path}<br>"
                         f"<b>Ação:</b> ✏️ Renomear arquivo"
                         f"{subsequent_note}"
                     )
                 else:
+                    esc_summary = html.escape(item.get_description_summary() or '')
                     details = (
-                        f"<b>Arquivo:</b> {item.file_name}<br>"
-                        f"<b>Caminho:</b> {item.path}<br>"
-                        f"<b>Ação:</b> {item.get_description_summary()}<br>"
-                        f"<b>Descrição Anterior:</b> <i>{item.old_value or '(vazia)'}</i>"
+                        f"{status_banner}"
+                        f"<b>Arquivo:</b> {esc_name}<br>"
+                        f"<b>Caminho:</b> {esc_path}<br>"
+                        f"<b>Ação:</b> {esc_summary}<br>"
+                        f"<b>Descrição Anterior:</b> <i>{esc_old or '(vazia)'}</i>"
                         f"{subsequent_note}"
                     )
                 self.details_label.setText(details)
@@ -1116,8 +1168,10 @@ class StagingQueueDialog(QDialog):
         result = self._context_result or {}
         self.executionCompleted.emit(result.get('completed', 0) + result.get('applied', 0))
         self._populate_list()
+        blocked_count = sum(1 for it in self.queue.items if getattr(it, 'execution_state', 'pending') == 'blocked')
+        blocked_part = f'; bloqueados: {blocked_count}' if blocked_count else ''
         message = self._context_failure or (
-            f'Confirmados no Drive: {result.get("completed", 0)}; aguardando/conferência: {result.get("waiting", 0)}. '
+            f'Confirmados no Drive: {result.get("completed", 0)}; aguardando/conferência: {result.get("waiting", 0)}{blocked_part}. '
             f'Tentativas liberadas após revisão: {result.get("released", 0)}. '
             'Operações dependentes permanecem na fila para nova aprovação quando liberadas.\n'
             + '\n'.join(result.get('errors', [])[:15]))

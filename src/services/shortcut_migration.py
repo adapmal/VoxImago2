@@ -5,17 +5,20 @@ entre Drive e diário não é atômica; respostas incertas exigem leitura de ret
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 import hashlib
 import json
+import os
 import re
 import sqlite3
+import threading
 import time
 import uuid
 from collections import defaultdict
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 
-from PyQt6.QtCore import QObject, pyqtSignal
+from PyQt6.QtCore import QLockFile, QObject, pyqtSignal
 from googleapiclient.errors import HttpError
 
 from src.services.drive_retry import execute_drive_read
@@ -124,9 +127,49 @@ class MigrationAPI(DriveCatalog):
         return list(self.listing(f"'{escape_query(parent)}' in parents and trashed = false", drive))
 
 
+_LOCK_GUARD = threading.Lock()
+_IN_PROCESS_LOCKS: set[str] = set()
+
+
+@contextmanager
+def journal_execution_lock(journal_path: Path):
+    """Trava exclusiva (entre threads e entre processos) sobre o diário local."""
+    lock_path = Path(journal_path).resolve().parent / 'execution.lock'
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_key = os.path.normcase(str(lock_path))
+    with _LOCK_GUARD:
+        if lock_key in _IN_PROCESS_LOCKS:
+            raise ValueError(
+                'Já existe uma operação de incorporação ou limpeza em andamento neste diário. '
+                'Aguarde concluir antes de iniciar outra.'
+            )
+        _IN_PROCESS_LOCKS.add(lock_key)
+    qlock = QLockFile(str(lock_path))
+    qlock.setStaleLockTime(0)
+    if not qlock.tryLock(0):
+        with _LOCK_GUARD:
+            _IN_PROCESS_LOCKS.discard(lock_key)
+        raise ValueError(
+            'Já existe uma operação de incorporação ou limpeza em andamento neste diário. '
+            'Aguarde concluir antes de iniciar outra.'
+        )
+    try:
+        yield lock_path
+    finally:
+        try:
+            qlock.unlock()
+        finally:
+            with _LOCK_GUARD:
+                _IN_PROCESS_LOCKS.discard(lock_key)
+
+
 class MigrationJournal:
+    @staticmethod
+    def journal_path_for(db_name) -> Path:
+        return Path(db_name).resolve().parent / 'shortcut_migration' / 'journal.db'
+
     def __init__(self, db_name):
-        directory = Path(db_name).resolve().parent / 'shortcut_migration'
+        directory = self.journal_path_for(db_name).parent
         directory.mkdir(parents=True, exist_ok=True)
         self.path = directory / 'journal.db'
         self.conn = sqlite3.connect(self.path, timeout=10)
@@ -138,6 +181,11 @@ class MigrationJournal:
                 payload TEXT, state TEXT, error TEXT, PRIMARY KEY(job,id));
             CREATE TABLE IF NOT EXISTS objects(key TEXT PRIMARY KEY, payload TEXT,
                 remote_id TEXT, state TEXT);
+            CREATE TABLE IF NOT EXISTS cleanup_jobs(id TEXT PRIMARY KEY, created REAL, plan TEXT);
+            CREATE TABLE IF NOT EXISTS cleanup_folders(job TEXT, id TEXT, position INTEGER,
+                payload TEXT, state TEXT, error TEXT, PRIMARY KEY(job,id));
+            CREATE TABLE IF NOT EXISTS cleanup_shortcuts(job TEXT, id TEXT, folder_id TEXT,
+                position INTEGER, payload TEXT, state TEXT, error TEXT, PRIMARY KEY(job,id));
         ''')
 
     def save_plan(self, plan):
@@ -166,6 +214,20 @@ class MigrationJournal:
         return [(jid, json.loads(p)['source']['name'], created) for jid, created, p in
                 self.conn.execute('SELECT id,created,plan FROM jobs ORDER BY created DESC LIMIT 30')]
 
+    def jobs_detailed(self):
+        result = []
+        for jid, created, raw_plan in self.conn.execute(
+                'SELECT id,created,plan FROM jobs ORDER BY created DESC LIMIT 30'):
+            plan = json.loads(raw_plan)
+            source = plan.get('source') or {}
+            result.append({
+                'id': jid,
+                'created': created,
+                'source_id': source.get('id', ''),
+                'source_name': source.get('name', ''),
+            })
+        return result
+
     def item(self, job, row, state, error=''):
         with self.conn:
             self.conn.execute('UPDATE items SET payload=?,state=?,error=? WHERE job=? AND id=?',
@@ -187,6 +249,165 @@ class MigrationJournal:
                 "DELETE FROM objects WHERE key=? AND remote_id IS NULL AND state='creating'",
                 (key,),
             )
+
+    def save_cleanup_plan(self, plan):
+        header = {k: v for k, v in plan.items() if k not in ('folders', 'shortcuts')}
+        with self.conn:
+            self.conn.execute(
+                'INSERT INTO cleanup_jobs VALUES (?,?,?)',
+                (plan['id'], plan.get('created', time.time()), json.dumps(header)),
+            )
+            self.conn.executemany(
+                'INSERT INTO cleanup_folders VALUES (?,?,?,?,?,?)',
+                [
+                    (
+                        plan['id'],
+                        row['id'],
+                        idx,
+                        json.dumps(row),
+                        row.get('state', 'pending' if row.get('eligible') else 'blocked'),
+                        row.get('error', ''),
+                    )
+                    for idx, row in enumerate(plan['folders'])
+                ],
+            )
+            self.conn.executemany(
+                'INSERT INTO cleanup_shortcuts VALUES (?,?,?,?,?,?,?)',
+                [
+                    (
+                        plan['id'],
+                        row['id'],
+                        row['folder_id'],
+                        idx,
+                        json.dumps(row),
+                        row.get('state', 'pending' if row.get('eligible') else 'blocked'),
+                        row.get('error', ''),
+                    )
+                    for idx, row in enumerate(plan['shortcuts'])
+                ],
+            )
+
+    def load_cleanup(self, job):
+        found = self.conn.execute('SELECT plan FROM cleanup_jobs WHERE id=?', (job,)).fetchone()
+        if not found:
+            raise ValueError('Revisão de limpeza não encontrada no diário desta instalação.')
+        plan = json.loads(found[0])
+        plan['folders'] = []
+        for payload, state, error in self.conn.execute(
+                'SELECT payload,state,error FROM cleanup_folders WHERE job=? ORDER BY position', (job,)):
+            row = json.loads(payload)
+            row.update(state=state, error=error)
+            plan['folders'].append(row)
+        plan['shortcuts'] = []
+        for payload, state, error in self.conn.execute(
+                'SELECT payload,state,error FROM cleanup_shortcuts WHERE job=? ORDER BY position', (job,)):
+            row = json.loads(payload)
+            row.update(state=state, error=error)
+            plan['shortcuts'].append(row)
+        return plan
+
+    def cleanup_jobs(self):
+        return [
+            (jid, json.loads(p)['source']['name'], created)
+            for jid, created, p in self.conn.execute(
+                'SELECT id,created,plan FROM cleanup_jobs ORDER BY created DESC LIMIT 30'
+            )
+        ]
+
+    def cleanup_folder(self, job, row, state, error=''):
+        with self.conn:
+            self.conn.execute(
+                'UPDATE cleanup_folders SET payload=?,state=?,error=? WHERE job=? AND id=?',
+                (json.dumps(row), state, error, job, row['id']),
+            )
+        row.update(state=state, error=error)
+
+    def cleanup_shortcut(self, job, row, state, error=''):
+        with self.conn:
+            self.conn.execute(
+                'UPDATE cleanup_shortcuts SET payload=?,state=?,error=? WHERE job=? AND id=?',
+                (json.dumps(row), state, error, job, row['id']),
+            )
+        row.update(state=state, error=error)
+
+    def migration_context_for_folders(self, folder_ids, linked_job_id=None):
+        """Consulta o diário de incorporação para conferir atalhos registrados e pendências."""
+        folder_set = set(folder_ids)
+        blocked_folders = defaultdict(list)
+        shortcut_records = {}
+        marker_records = {}
+
+        job_created = {
+            jid: created
+            for jid, created in self.conn.execute('SELECT id,created FROM jobs')
+        }
+        completed_ts = {}
+        raw_items = list(self.conn.execute('SELECT job,id,payload,state,error FROM items'))
+        for jid, src_id, _payload, state, _err in raw_items:
+            if state == 'completed':
+                ts = job_created.get(jid, 0.0)
+                if ts >= completed_ts.get(src_id, -1.0):
+                    completed_ts[src_id] = ts
+
+        for key, raw_payload, remote_id, state in self.conn.execute(
+                'SELECT key,payload,remote_id,state FROM objects'):
+            body = json.loads(raw_payload)
+            parents = body.get('parents') or []
+            if state == 'creating' and any(p in folder_set for p in parents):
+                for p in parents:
+                    if p in folder_set:
+                        blocked_folders[p].append(
+                            'Há criação incerta de pasta/atalho pendente no diário de incorporação.'
+                        )
+            if body.get('mimeType') == SHORTCUT:
+                rec = {
+                    'marker': key,
+                    'remote_id': remote_id,
+                    'state': state,
+                    'target_id': (body.get('shortcutDetails') or {}).get('targetId'),
+                    'parent_id': parents[0] if parents else None,
+                    'name': body.get('name', ''),
+                }
+                marker_records[key] = rec
+                if remote_id:
+                    shortcut_records[remote_id] = dict(rec)
+
+        in_progress_states = ('preparing', 'shortcut_confirmed', 'moving', 'error')
+        for jid, src_id, raw_payload, state, _err in raw_items:
+            row = json.loads(raw_payload)
+            src = row.get('source') or {}
+            src_parents = src.get('parents') or []
+            parent_id = src_parents[0] if src_parents else None
+            sc_id = row.get('shortcut_id')
+            fp = fingerprint(src)
+            if sc_id:
+                existing = shortcut_records.setdefault(sc_id, {})
+                existing.update({
+                    'remote_id': sc_id,
+                    'target_id': row.get('target_id') or existing.get('target_id'),
+                    'source_fingerprint': fp,
+                    'source_sha256': src.get('sha256Checksum') or existing.get('source_sha256'),
+                    'migration_job_id': jid,
+                    'migration_state': state,
+                })
+            if parent_id not in folder_set:
+                continue
+            if linked_job_id and jid == linked_job_id and state != 'completed':
+                blocked_folders[parent_id].append(
+                    f'A incorporação vinculada ainda possui item não concluído ({src.get("name", src_id)}: {state}).'
+                )
+            elif state in in_progress_states:
+                ts = job_created.get(jid, 0.0)
+                if completed_ts.get(src_id, -1.0) < ts:
+                    blocked_folders[parent_id].append(
+                        f'Há operação de incorporação em aberto ou incerta ({src.get("name", src_id)}: {state}).'
+                    )
+
+        return {
+            'blocked_folders': dict(blocked_folders),
+            'shortcut_records': shortcut_records,
+            'marker_records': marker_records,
+        }
 
     def close(self):
         self.conn.close()
@@ -516,84 +737,91 @@ class ShortcutMigration:
             raise ValueError('A execução exige modo Produção e permissão de escrita.')
         assert_queue_empty(self.db_name)
         self._destination_names.clear()
-        journal = MigrationJournal(self.db_name)
+        journal_path = MigrationJournal.journal_path_for(self.db_name)
         result = dict(completed=0, imported=0, duplicates=0, errors=[], cancelled=False,
-                      uncertain_creates=[], journal=str(journal.path))
-        try:
-            plan = journal.load(job)
-            if plan.get('name_plan_version') != 1:
-                raise ValueError('Revisão antiga sem prévia de nomes finais. Faça uma nova análise antes de executar.')
-            if plan['bank'] != self.bank or plan['archive_drive'] != self.archive_drive:
-                raise ValueError('Os Drives configurados mudaram desde a análise.')
-            selected = set(selected)
-            rows = [r for r in plan['items'] if r['source']['id'] in selected and r['state'] not in ('completed', 'blocked')]
-            if not rows:
-                return result
-            self.folder(plan['destination']['id'], self.bank, writable=True)
-            self.verify_source_tree(plan, rows)
-            _, _, mirror_folders = self._folders_needed_for_rows(plan, rows)
-            # Uma revisão pode ser retomada dias depois. Não arquivar uma cópia nova
-            # silenciosamente nem importar algo que agora já existe no banco.
-            self.progress(-1, 'Revalidando hashes atuais do Banco de Imagens...')
-            current_hashes = defaultdict(set)
-            for item in self.api.listing('trashed = false', self.bank):
-                if item.get('mimeType') not in (FOLDER_MIME, SHORTCUT) and fingerprint(item):
-                    current_hashes[fingerprint(item)].add(item['id'])
-            folders = {}
-            for f in mirror_folders:
-                self.check_cancelled()
-                meta = f['meta']
-                parent = (plan['destination']['id'] if meta['id'] == plan['source']['id']
-                          else folders[meta['parents'][0]])
+                      uncertain_creates=[], journal=str(journal_path))
+        with journal_execution_lock(journal_path):
+            journal = MigrationJournal(self.db_name)
+            try:
+                plan = journal.load(job)
+                if plan.get('name_plan_version') != 1:
+                    raise ValueError('Revisão antiga sem prévia de nomes finais. Faça uma nova análise antes de executar.')
+                if plan['bank'] != self.bank or plan['archive_drive'] != self.archive_drive:
+                    raise ValueError('Os Drives configurados mudaram desde a análise.')
+                selected = set(selected)
+                rows = [r for r in plan['items'] if r['source']['id'] in selected and r['state'] not in ('completed', 'blocked')]
+                if not rows:
+                    return result
+                self.folder(plan['destination']['id'], self.bank, writable=True)
+                self.verify_source_tree(plan, rows)
+                _, _, mirror_folders = self._folders_needed_for_rows(plan, rows)
+                # Uma revisão pode ser retomada dias depois. Não arquivar uma cópia nova
+                # silenciosamente nem importar algo que agora já existe no banco.
+                self.progress(-1, 'Revalidando hashes atuais do Banco de Imagens...')
+                current_hashes = defaultdict(set)
+                for item in self.api.listing('trashed = false', self.bank):
+                    if item.get('mimeType') not in (FOLDER_MIME, SHORTCUT) and fingerprint(item):
+                        current_hashes[fingerprint(item)].add(item['id'])
+                folders = {}
+                for f in mirror_folders:
+                    self.check_cancelled()
+                    meta = f['meta']
+                    parent = (plan['destination']['id'] if meta['id'] == plan['source']['id']
+                              else folders[meta['parents'][0]])
+                    try:
+                        folders[meta['id']] = self.mirrored_folder(journal, meta, parent, f.get('planned_name'))['id']
+                    except UncertainCreateError as exc:
+                        result['errors'].append(f"{meta['name']}: {exc}")
+                        result['uncertain_creates'].append(exc.object_key)
+                        return result
                 try:
-                    folders[meta['id']] = self.mirrored_folder(journal, meta, parent, f.get('planned_name'))['id']
+                    archive = self.ensure_archive(journal) if any(r['action'] == 'duplicate' for r in rows) else None
                 except UncertainCreateError as exc:
-                    result['errors'].append(f"{meta['name']}: {exc}")
+                    result['errors'].append(f"APAGAR: {exc}")
                     result['uncertain_creates'].append(exc.object_key)
                     return result
-            try:
-                archive = self.ensure_archive(journal) if any(r['action'] == 'duplicate' for r in rows) else None
-            except UncertainCreateError as exc:
-                result['errors'].append(f"APAGAR: {exc}")
-                result['uncertain_creates'].append(exc.object_key)
-                return result
-            for index, row in enumerate(rows):
-                self.check_cancelled()
-                self.progress(int(index * 100 / len(rows)), f'Processando {index + 1:,}/{len(rows):,}: {row["source"]["name"]}')
-                try:
-                    if row['action'] == 'import' and current_hashes.get(fingerprint(row['source']), set()) - {row['source']['id']}:
-                        raise ValueError('Surgiu outra cópia no banco após a análise; reanalise antes de escolher o alvo do atalho.')
-                    self.execute_one(plan, row, folders, archive, journal)
-                    if row['action'] == 'import':
-                        current_hashes[fingerprint(row['source'])].add(row['source']['id'])
-                    result['completed'] += 1
-                    result['duplicates' if row['action'] == 'duplicate' else 'imported'] += 1
-                except DedupCancelled:
-                    raise
-                except UncertainCreateError as exc:
-                    journal.item(job, row, 'error', str(exc))
-                    result['errors'].append(f'{row["source"]["name"]}: {exc}')
-                    result['uncertain_creates'].append(exc.object_key)
-                    break
-                except Exception as exc:
-                    journal.item(job, row, 'error', str(exc))
-                    result['errors'].append(f'{row["source"]["name"]}: {exc}')
-                    break  # Resposta incerta não é autorização para repetir nem continuar às cegas.
-        except DedupCancelled:
-            result['cancelled'] = True
-        finally:
-            journal.close()
+                for index, row in enumerate(rows):
+                    self.check_cancelled()
+                    self.progress(int(index * 100 / len(rows)), f'Processando {index + 1:,}/{len(rows):,}: {row["source"]["name"]}')
+                    try:
+                        self.execute_one(plan, row, folders, archive, journal, current_hashes=current_hashes)
+                        if row['action'] == 'import':
+                            current_hashes[fingerprint(row['source'])].add(row['source']['id'])
+                        result['completed'] += 1
+                        result['duplicates' if row['action'] == 'duplicate' else 'imported'] += 1
+                    except DedupCancelled:
+                        raise
+                    except UncertainCreateError as exc:
+                        journal.item(job, row, 'error', str(exc))
+                        result['errors'].append(f'{row["source"]["name"]}: {exc}')
+                        result['uncertain_creates'].append(exc.object_key)
+                        break
+                    except Exception as exc:
+                        journal.item(job, row, 'error', str(exc))
+                        result['errors'].append(f'{row["source"]["name"]}: {exc}')
+                        break  # Resposta incerta não é autorização para repetir nem continuar às cegas.
+            except DedupCancelled:
+                result['cancelled'] = True
+            finally:
+                journal.close()
         return result
 
-    def execute_one(self, plan, row, folders, archive, journal):
+    def execute_one(self, plan, row, folders, archive, journal, current_hashes=None):
         original = row['source']
         source_parent = original['parents'][0]
         dest_parent = archive if row['action'] == 'duplicate' else folders[source_parent]
         dest_drive = self.archive_drive if row['action'] == 'duplicate' else self.bank
         fresh = self.api.get(original['id'])
         moved_already = fresh.get('parents') == [dest_parent] and fresh.get('driveId') == dest_drive
-        if not moved_already and not unchanged_file(original, fresh):
-            raise ValueError('Arquivo alterado desde a análise; nenhuma nova movimentação autorizada.')
+        shortcut_key = self.key('shortcut', original['id'], source_parent, row['target_id'])
+        if not moved_already:
+            # Ignora incremento isolado de `version` (ex.: visualização no Drive);
+            # mudanças reais continuam bloqueadas e a gravação usa If-Match (ETag).
+            if not unchanged_file(original, fresh, check_version=False):
+                raise ValueError('Arquivo alterado desde a análise; nenhuma nova movimentação autorizada.')
+            if (row['action'] == 'import' and current_hashes is not None
+                    and current_hashes.get(fingerprint(original), set()) - {original['id']}):
+                raise ValueError('Surgiu outra cópia no banco após a análise; reanalise antes de escolher o alvo do atalho.')
         if not same_content(original, fresh) or fresh.get('trashed'):
             raise ValueError('Conteúdo mudou ou arquivo está na lixeira.')
         if row['action'] == 'duplicate':
@@ -612,11 +840,11 @@ class ShortcutMigration:
                 raise ValueError('Nome final não aprovado; reanalise.')
             elif name_key(row['destination_name']) in names:
                 raise ValueError('Nome planejado foi ocupado desde a tentativa anterior; revisão necessária.')
-        elif not row.get('destination_name') or fresh.get('name') != row['destination_name']:
+        elif (not row.get('destination_name') or fresh.get('name') != row['destination_name']
+              or (row.get('state') == 'pending' and not journal.object(shortcut_key))):
             raise ValueError('Movimentação externa não registrada. Reanalise este arquivo.')
         row['destination_parent'] = dest_parent
         # O atalho já aponta ao alvo definitivo. Não alteramos atalhos preexistentes.
-        shortcut_key = self.key('shortcut', original['id'], source_parent, row['target_id'])
         shortcut_body = dict(name=original['name'], mimeType=SHORTCUT, parents=[source_parent],
                              shortcutDetails={'targetId': row['target_id']})
         journal.item(plan['id'], row, 'preparing')
@@ -626,7 +854,7 @@ class ShortcutMigration:
         self.check_cancelled()
         if not moved_already:
             current = self.api.get(original['id'])
-            if not unchanged_file(fresh, current):
+            if not unchanged_file(fresh, current, check_version=False):
                 raise ValueError('Arquivo mudou após a criação do atalho. Movimento bloqueado.')
             if name_key(row['destination_name']) in self.destination_names(dest_parent, dest_drive, refresh=True):
                 raise ValueError('Nome ocupado após criar o atalho. Movimento bloqueado; revise o diário.')

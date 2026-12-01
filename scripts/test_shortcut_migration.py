@@ -4,6 +4,7 @@ import json
 import os
 import re
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -536,6 +537,139 @@ class MigrationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'prévia'):
             self.execute(plan)
         self.assertEqual([], self.drive.writes)
+
+    def test_concurrent_execute_blocked_by_journal_lock(self):
+        plan = self.scan()
+        entered = threading.Event()
+        release = threading.Event()
+        real_create = self.drive.create
+        first_create = {'done': False}
+
+        def slow_create(body, **kwargs):
+            req = real_create(body, **kwargs)
+            if not first_create['done']:
+                first_create['done'] = True
+
+                def perform(r):
+                    entered.set()
+                    release.wait(timeout=5)
+                    return req.execute()
+
+                return Request(perform)
+            return req
+
+        engine2 = ShortcutMigration(self.drive, self.db, self.cfg)
+        second_error = []
+        first_result = []
+
+        def run_first():
+            with patch.object(self.drive, 'create', side_effect=slow_create):
+                first_result.append(self.execute(plan))
+
+        t1 = threading.Thread(target=run_first)
+        t1.start()
+        self.assertTrue(entered.wait(timeout=5))
+        try:
+            engine2.execute(plan['id'], ['photo', 'child'])
+        except ValueError as exc:
+            second_error.append(str(exc))
+        finally:
+            release.set()
+            t1.join(timeout=5)
+
+        self.assertTrue(second_error)
+        self.assertIn('andamento', second_error[0])
+        self.assertEqual(1, len(first_result))
+        self.assertEqual([], first_result[0]['errors'])
+        self.assertEqual(2, first_result[0]['completed'])
+        bank_roots = [
+            v for v in self.drive.items.values()
+            if v.get('name') == 'Fotos Maria' and v.get('driveId') == 'bank'
+        ]
+        self.assertEqual(1, len(bank_roots))
+        self.assertEqual(['completed', 'completed'], [r['state'] for r in self.load(plan)['items']])
+
+    def test_qlockfile_contention_blocks_execute_without_writes(self):
+        plan = self.scan()
+        with patch('src.services.shortcut_migration.QLockFile.tryLock', return_value=False):
+            with self.assertRaisesRegex(ValueError, 'andamento'):
+                self.execute(plan)
+        self.assertEqual([], self.drive.writes)
+
+    def test_resume_reconciles_already_moved_item_even_if_new_bank_duplicate_appears(self):
+        plan = self.scan()
+        self.drive.fail_move_after = True
+        r1 = self.execute(plan, ['photo'])
+        self.assertTrue(r1['errors'])
+        self.assertEqual('bank', self.drive.items['photo']['driveId'])
+        self.assertEqual('error', self.load(plan)['items'][0]['state'])
+
+        # Outra cópia idêntica aparece no Banco após o movimento ter ocorrido.
+        self.drive.photo('new-bank-copy', 'outra_copia.jpg', 'destination', md5='a' * 32)
+        moves_before = len([w for w in self.drive.writes if w[0] == 'move'])
+        r2 = self.execute(plan, ['photo'])
+        self.assertEqual([], r2['errors'])
+        self.assertEqual(1, r2['completed'])
+        self.assertEqual(moves_before, len([w for w in self.drive.writes if w[0] == 'move']))
+        self.assertEqual('completed', self.load(plan)['items'][0]['state'])
+
+        # Já um item AINDA NÃO movido continua bloqueado se surgir cópia nova no Banco.
+        self.drive.photo('new-bank-copy-child', 'outra_child.jpg', 'destination', md5='b' * 32)
+        r3 = self.execute(plan, ['child'])
+        self.assertTrue(r3['errors'])
+        self.assertIn('Surgiu outra cópia', r3['errors'][0])
+        self.assertEqual(['nested'], self.drive.items['child']['parents'])
+
+    def test_external_unrecorded_move_to_destination_still_blocked(self):
+        plan = self.scan()
+        # Cria pasta destino igual à planejada e move o arquivo fora do diário.
+        self.drive.folder('ext_dest', 'Fotos Maria', 'destination', 'bank')
+        dest_key = self.engine.key('folder', 'source', 'destination')
+        self.drive.items['ext_dest']['appProperties'] = {MARKER: dest_key}
+        self.drive.items['photo']['parents'] = ['ext_dest']
+        self.drive.items['photo']['driveId'] = 'bank'
+        r = self.execute(plan, ['photo'])
+        self.assertTrue(r['errors'])
+        self.assertIn('Movimentação externa não registrada', r['errors'][0])
+
+    def test_version_only_change_does_not_block_import_while_etag_still_protects_write(self):
+        plan = self.scan()
+        # Incremento interno de `version` entre análise e execução (sem alterar metadados relevantes)
+        self.drive.items['photo']['version'] = '7'
+        # E novo incremento de `version` entre criação do atalho e leitura pré-movimento
+        real_create = self.drive.create
+
+        def bump_version_on_shortcut(body, **kwargs):
+            req = real_create(body, **kwargs)
+            if body.get('mimeType') == SHORTCUT and body.get('name') == 'foto.jpg':
+                def perform(r):
+                    res = req.execute()
+                    self.drive.items['photo']['version'] = '8'
+                    return res
+                return Request(perform)
+            return req
+
+        with patch.object(self.drive, 'create', side_effect=bump_version_on_shortcut):
+            r = self.execute(plan, ['photo'])
+        self.assertEqual([], r['errors'])
+        self.assertEqual(1, r['imported'])
+        self.assertEqual('bank', self.drive.items['photo']['driveId'])
+
+        # Alteração concorrente APÓS a última leitura (ETag obsoleto) continua bloqueada por 412.
+        real_update = self.drive.update
+
+        def stale_etag_update(fileId, addParents, removeParents, body, **kwargs):
+            req = real_update(fileId, addParents, removeParents, body, **kwargs)
+            def perform(r):
+                self.drive.items[fileId]['version'] = '99'
+                return req.execute()
+            return Request(perform)
+
+        with patch.object(self.drive, 'update', side_effect=stale_etag_update):
+            r2 = self.execute(plan, ['child'])
+        self.assertTrue(r2['errors'])
+        self.assertIn('412', r2['errors'][0])
+        self.assertEqual(['nested'], self.drive.items['child']['parents'])
 
 
 class MigrationDialogTests(unittest.TestCase):

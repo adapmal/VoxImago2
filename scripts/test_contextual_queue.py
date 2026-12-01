@@ -636,6 +636,108 @@ class ContextTests(unittest.TestCase):
         self.assertTrue(any('Google limitou as consultas; nova tentativa em ' in m for m in wait_messages))
         self.assertEqual('pending', self.rows()[rename.operation_id]['execution_state'])
 
+    def test_bind_reports_specific_reasons_for_missing_ambiguous_and_validation_blocks(self):
+        remote = dict(id='drive-photo', name='foto.jpg', parents=['bank'], size='10', driveId='bank')
+        # 1) 0 matches no Drive (ex.: sufixo (2) local que não existe no Drive)
+        cloud_missing = self.real_cloud_with_fake_api([], remote)
+        with self.assertRaises(ValueError) as ctx_miss:
+            cloud_missing.bind(self.item('add_tags', 'Nova'), self.catalog)
+        self.assertIn('não encontrado com este nome na pasta do Drive', str(ctx_miss.exception))
+
+        # 2) 2+ homônimos na pasta do Drive
+        cloud_dup = self.real_cloud_with_fake_api(
+            [remote, dict(remote, id='other', name='FOTO.JPG')], remote
+        )
+        with self.assertRaises(ValueError) as ctx_dup:
+            cloud_dup.bind(self.item('add_tags', 'Nova'), self.catalog)
+        self.assertIn('2 arquivos com o mesmo nome', str(ctx_dup.exception))
+
+        # 3) ID salvo diverge do arquivo encontrado na pasta
+        cloud_div = self.real_cloud_with_fake_api([remote], remote)
+        with self.assertRaises(ValueError) as ctx_div:
+            cloud_div.bind(self.item('add_tags', 'Nova'), self.catalog, 'outro-id')
+        self.assertIn('vínculo divergente', str(ctx_div.exception))
+
+        # 4) Bloqueio vindo de drive_link_validation (remote_missing)
+        with self.catalog.conn:
+            self.catalog.conn.execute(
+                'CREATE TABLE drive_link_validation('
+                'local_file_id TEXT PRIMARY KEY, drive_id TEXT, status TEXT, details TEXT)'
+            )
+            self.catalog.conn.execute(
+                'INSERT INTO drive_link_validation VALUES (?,?,?,?)',
+                (norm(self.photo), 'old-id', 'remote_missing', 'ID ausente')
+            )
+        self.catalog.tables.add('drive_link_validation')
+        with self.assertRaises(ValueError) as ctx_val:
+            cloud_div.bind(self.item('add_tags', 'Nova'), self.catalog)
+        self.assertIn('não existe mais no Drive', str(ctx_val.exception))
+
+    def test_dialog_displays_block_reason_in_details_panel(self):
+        import time
+        from types import SimpleNamespace
+        from PyQt6.QtCore import QObject, pyqtSignal
+        from PyQt6.QtTest import QTest
+        from PyQt6.QtWidgets import QApplication
+        from src.ui.staging_queue import StagingQueueDialog
+        class Signals(QObject):
+            changed = pyqtSignal(int)
+        app = QApplication.instance() or QApplication([])
+        self.__class__._qt_app = app
+        signals = Signals()
+        blocked = self.item('add_tags', '&boa')
+        blocked.execution_state = 'blocked'
+        blocked.execution_message = 'Arquivo "foto (2).jpg" não encontrado com este nome na pasta do Drive.'
+        self.save(blocked)
+        queue = SimpleNamespace(items=[blocked], store=self.store, busy=False, _autosave_worker=None,
+                                queueChanged=signals.changed, can_edit=lambda: True)
+        queue.count = lambda: len(queue.items)
+        queue.release = lambda: setattr(queue, 'busy', False)
+        config = Mock()
+        config.is_read_only.return_value = False
+        config.is_sandbox.return_value = False
+        with patch('src.ui.staging_queue.StagingQueue', return_value=queue), \
+             patch('src.ui.staging_queue.ConfigManager', return_value=config):
+            dialog = StagingQueueDialog(db_indexer=SimpleNamespace(db_name=self.db))
+            try:
+                dialog.show()
+                deadline = time.monotonic() + 10
+                while dialog._list_loading and time.monotonic() < deadline:
+                    QTest.qWait(10)
+                dialog.list_widget.setCurrentRow(0)
+                app.processEvents()
+                details = dialog.details_label.text()
+                self.assertIn('BLOQUEADO', details)
+                self.assertIn('não encontrado com este nome na pasta do Drive', details)
+                self.assertIn('&amp;boa', details)
+            finally:
+                dialog.close()
+                dialog.deleteLater()
+                app.processEvents()
+
+    def test_add_tags_preserves_commaless_old_filename_description(self):
+        from src.services.batch_tags import effective_description
+        old_fn = 'mb     sacramentos       sítio  sma       2020   09 13th     fb  6       batismo     gilson (1) (1).jpg'
+        add = self.item('add_tags', '2020, Brasil, Missa')
+        result = effective_description(old_fn, [add])
+        self.assertEqual(f'{old_fn}, 2020, Brasil, Missa', result)
+
+    def test_drive_only_add_tags_uses_drive_id_without_local_path(self):
+        remote = dict(id='drive-only-1', name='sem_sufixo.jpg', description='2021, Brasil', driveId='bank')
+        cloud = self.real_cloud_with_fake_api([remote], remote)
+        written = {}
+        def fake_set(rem, text):
+            written[rem['id']] = text
+            remote['description'] = text
+        cloud.set_description = fake_set
+        item = StagingItem('drive-only-1', 'sem_sufixo.jpg', '', 'add_tags', '', 'Páscoa, vela')
+        self.save(item)
+        engine = ContextEngine(self.store, self.catalog, cloud, self.cfg)
+        result = engine.run([item.operation_id])
+        self.assertEqual(1, result['completed'])
+        self.assertEqual('2021, Brasil, Páscoa, vela', written['drive-only-1'])
+        self.assertEqual([], self.store.load())
+
 
 if __name__ == '__main__':
     unittest.main()

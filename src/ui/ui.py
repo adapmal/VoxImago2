@@ -125,6 +125,11 @@ class DriveFileGalleryApp(QMainWindow):
         dlg = ShortcutMigrationDialog(self, indexer=self.indexer, drive_service=self.service)
         dlg.exec()
 
+    def _open_source_folder_cleanup(self):
+        from src.ui.source_folder_cleanup_dialog import SourceFolderCleanupDialog
+        dlg = SourceFolderCleanupDialog(self, indexer=self.indexer, drive_service=self.service)
+        dlg.exec()
+
     def _open_name_disambiguation(self):
         from src.ui.name_disambiguation_dialog import NameDisambiguationDialog
         dlg = NameDisambiguationDialog(self, indexer=self.indexer, drive_service=self.service)
@@ -523,6 +528,7 @@ class DriveFileGalleryApp(QMainWindow):
         self.main_bar.action_deduplicate_hash.triggered.connect(
             self._open_hash_deduplicator)
         self.main_bar.action_shortcut_migration.triggered.connect(self._open_shortcut_migration)
+        self.main_bar.action_source_folder_cleanup.triggered.connect(self._open_source_folder_cleanup)
         self.main_bar.action_name_disambiguation.triggered.connect(self._open_name_disambiguation)
         self.main_bar.action_shortcut_audit.triggered.connect(self._open_shortcut_audit)
         self.main_bar.action_clear_cache.triggered.connect(

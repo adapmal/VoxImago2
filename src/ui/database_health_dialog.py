@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 import tempfile
@@ -31,6 +32,7 @@ class DatabaseHealthDialog(QDialog):
         self._cancel_requested = False
         self._force_kill_ready = False
         self._cancel_timer = None
+        self._raw_output_chunks = []
         self.setWindowTitle('Saude e reparo do banco')
         self.resize(860, 600)
 
@@ -233,6 +235,7 @@ class DatabaseHealthDialog(QDialog):
                 return
 
         self.current_writes = writes
+        self._raw_output_chunks = []
         self.output.clear()
         self.output.appendPlainText('Iniciando operacao...\n')
         self.progress.show()
@@ -250,12 +253,106 @@ class DatabaseHealthDialog(QDialog):
         self.process.errorOccurred.connect(self._process_error)
         self.process.start()
 
+    @staticmethod
+    def parse_revalidation_summary(raw_text):
+        """Extrai o ultimo JSON '[Resultado] {...}' emitido por revalidate_drive_links.py."""
+        if not raw_text:
+            return None
+        marker = '[Resultado] '
+        for line in reversed(str(raw_text).splitlines()):
+            idx = line.find(marker)
+            if idx < 0:
+                continue
+            payload_text = line[idx + len(marker):].strip()
+            try:
+                data = json.loads(payload_text)
+            except (ValueError, TypeError):
+                continue
+            if isinstance(data, dict) and 'applied' in data:
+                return data
+        return None
+
+    @staticmethod
+    def _unresolved_audit_count(summary):
+        status_counts = summary.get('status_counts') or {}
+        allowed = (
+            {'trusted_metadata', 'valid_hash', 'valid_hash_relinked', 'relinked_away'}
+            if summary.get('applied')
+            else {'trusted_metadata', 'valid_hash', 'valid_hash_relinked'}
+        )
+        return sum(
+            int(count or 0)
+            for status_name, count in status_counts.items()
+            if int(count or 0) > 0 and status_name not in allowed
+        )
+
+    @staticmethod
+    def format_completion_message(exit_code, summary=None):
+        """Monta mensagem final explicita (aplicados, adiados, bloqueados e pendencias da auditoria)."""
+        if exit_code == 130:
+            return '\nOperacao cancelada pelo usuario.'
+        if summary is not None:
+            applied_flag = bool(summary.get('applied'))
+            blocked = int(summary.get('blocked_conflicts_count', 0) or 0)
+            online_pending = int(summary.get('online_only_pending_count', 0) or 0)
+            audit_pending = DatabaseHealthDialog._unresolved_audit_count(summary)
+            if applied_flag:
+                applied_comps = int(summary.get('applied_components', 0) or 0)
+                applied_relinks = int(summary.get('applied_relinks', 0) or 0)
+                applied_confs = int(summary.get('applied_confirmations', 0) or 0)
+                applied_clears = int(summary.get('applied_clears', 0) or 0)
+                deferred = int(summary.get('deferred_components', 0) or 0)
+                skipped = int(summary.get('skipped_stale_components', 0) or 0)
+                blocked_total = skipped + blocked
+                audit_part = f'; pendencias da auditoria={audit_pending}' if 'status_counts' in summary else ''
+                counts_line = (
+                    f'Resumo: aplicados={applied_comps} componente(s) '
+                    f'({applied_relinks} revinculacao(oes), {applied_confs} confirmacao(oes), '
+                    f'{applied_clears} limpeza(s)); adiados={deferred}; '
+                    f'bloqueados={blocked_total} '
+                    f'(pulados na revalidacao/BD={skipped}, conflitos bloqueados={blocked}); '
+                    f'pendentes online={online_pending}{audit_part}.'
+                )
+                if exit_code not in (0, 1):
+                    status_line = f'Operacao terminou com codigo {exit_code}.'
+                elif skipped > 0 or blocked > 0 or deferred > 0 or online_pending > 0:
+                    status_line = 'Operacao concluida com alertas/itens para revisao.'
+                elif audit_pending > 0:
+                    status_line = 'Reparos selecionados concluidos; consulte as pendencias da auditoria.'
+                elif exit_code == 1:
+                    status_line = 'Operacao concluida com alertas/itens para revisao.'
+                else:
+                    status_line = 'Operacao concluida sem alertas.'
+                return f'\n{counts_line}\n{status_line}'
+            proposed_comps = int(summary.get('proposed_components_count', 0) or 0)
+            proposed_relinks = int(summary.get('proposed_relinks_count', 0) or 0)
+            counts_line = (
+                f'Resumo da auditoria: propostos={proposed_comps} componente(s) '
+                f'({proposed_relinks} vinculo(s)); bloqueados={blocked}; '
+                f'pendentes online={online_pending}; pendencias da auditoria={audit_pending}.'
+            )
+            if exit_code not in (0, 1):
+                status_line = f'Operacao terminou com codigo {exit_code}.'
+            elif exit_code == 1 or proposed_comps > 0 or blocked > 0 or online_pending > 0 or audit_pending > 0:
+                status_line = 'Operacao concluida com alertas para revisao.'
+            else:
+                status_line = 'Operacao concluida sem alertas.'
+            return f'\n{counts_line}\n{status_line}'
+
+        if exit_code == 0:
+            return '\nOperacao concluida sem alertas.'
+        if exit_code == 1:
+            return '\nOperacao concluida com alertas para revisao.'
+        return f'\nOperacao terminou com codigo {exit_code}.'
+
     def _read_output(self):
         if not self.process:
             return
         raw = bytes(self.process.readAllStandardOutput())
         if raw:
-            self.output.appendPlainText(raw.decode('utf-8', errors='replace').rstrip())
+            decoded = raw.decode('utf-8', errors='replace')
+            self._raw_output_chunks.append(decoded)
+            self.output.appendPlainText(decoded.rstrip())
             scrollbar = self.output.verticalScrollBar()
             scrollbar.setValue(scrollbar.maximum())
 
@@ -265,14 +362,9 @@ class DatabaseHealthDialog(QDialog):
         self._cleanup_cancel_file()
         self.progress.hide()
         self._set_buttons_enabled(True)
-        if exit_code == 0:
-            self.output.appendPlainText('\nOperacao concluida sem alertas.')
-        elif exit_code == 130:
-            self.output.appendPlainText('\nOperacao cancelada pelo usuario.')
-        elif exit_code == 1:
-            self.output.appendPlainText('\nOperacao concluida com alertas para revisao.')
-        else:
-            self.output.appendPlainText(f'\nOperacao terminou com codigo {exit_code}.')
+        raw_text = ''.join(self._raw_output_chunks) or self.output.toPlainText()
+        summary = self.parse_revalidation_summary(raw_text)
+        self.output.appendPlainText(self.format_completion_message(exit_code, summary))
 
         win = self._main_window()
         if win and hasattr(win, 'end_maintenance_operation'):

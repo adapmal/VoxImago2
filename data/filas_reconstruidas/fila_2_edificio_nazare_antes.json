@@ -1,0 +1,30 @@
+[
+  {
+    "schema_version": 2,
+    "file_id": "1stuQk0O0fdn4xdl6q4pw6cl4q_Cwc93D",
+    "file_name": "mb     prédio  sé       2016               projeto vida nova       edifício nazaré     ANTES   2.PNG",
+    "path": "",
+    "action_type": "add_tags",
+    "old_value": "",
+    "new_value": "2016, Brasil, Sé, SãoPaulo, horizontal",
+    "timestamp": 1795833321.9861271,
+    "operation_id": "6cd38c1ec4e242d8ac28074376e5fa6c",
+    "asset_id": "",
+    "execution_state": "pending",
+    "execution_message": ""
+  },
+  {
+    "schema_version": 2,
+    "file_id": "1MVDv5Gb7VOgZUJcXru_iPvHAfa2EkPjj",
+    "file_name": "mb     prédio  sé       2016               projeto vida nova       edifício nazaré     ANTES   3.PNG",
+    "path": "",
+    "action_type": "add_tags",
+    "old_value": "",
+    "new_value": "2016, Brasil, Sé, SãoPaulo, horizontal",
+    "timestamp": 1795833321.9861271,
+    "operation_id": "5a6eb8186b774ce695a00a1e06182500",
+    "asset_id": "",
+    "execution_state": "pending",
+    "execution_message": ""
+  }
+]

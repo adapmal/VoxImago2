@@ -24,13 +24,17 @@ from scripts.revalidate_drive_links import (
     build_atomic_relink_plan,
     build_local_candidate_index,
     build_remote_tree,
+    exit_code_for_revalidation,
     extract_local_rel_parts,
+    main as revalidation_main,
     read_local_links,
     remote_parent_paths,
     resolve_local_roots,
     resolve_suspects,
     run_audit_pipeline,
+    save_inventory,
     stale_drive_cache_ids,
+    validate_plan_clear_details,
     write_proposed_csv,
 )
 
@@ -194,6 +198,18 @@ class StrictPathSwapAndOnlineTests(unittest.TestCase):
             'webViewLink': f'https://drive.google.com/file/d/{fid}/view?usp=drivesdk',
         }
 
+    @staticmethod
+    def _live_fetchers(items):
+        by_id = {it['id']: dict(it) for it in items}
+
+        def fetch_item(fid):
+            return by_id.get(fid)
+
+        def fetch_children(pid):
+            return [v for v in by_id.values() if not v.get('trashed') and pid in (v.get('parents') or [])]
+
+        return {'item_fetcher': fetch_item, 'children_fetcher': fetch_children}
+
     def test_full_path_required_and_broken_cycle_homonymous_trees_block_repair(self):
         data = b'mesma-foto-id-diferente'
         items = [
@@ -262,7 +278,7 @@ class StrictPathSwapAndOnlineTests(unittest.TestCase):
         self.assertEqual(3, plan['components'][0]['size'])
         statuses, stats = apply_plan_components(
             self.connection, plan, drive_id=self.drive_id, scan_roots=self.scan_roots,
-            remote_by_id=remote_by_id, remote_tree=tree, audit_rows=rows,
+            remote_by_id=remote_by_id, audit_rows=rows, **self._live_fetchers(items),
         )
         self.assertEqual(1, stats['applied_components'])
         self.assertEqual(3, stats['applied_relinks'])
@@ -431,7 +447,7 @@ class StrictPathSwapAndOnlineTests(unittest.TestCase):
         # 1) limit=1 nao deve quebrar a troca {A,B} (tamanho 2): aplica apenas {C} (tamanho 1).
         statuses_lim1, stats_lim1 = apply_plan_components(
             self.connection, plan, drive_id=self.drive_id, scan_roots=self.scan_roots,
-            remote_by_id=remote_by_id, remote_tree=tree, limit=1, rehash_disk=True,
+            remote_by_id=remote_by_id, limit=1, rehash_disk=True, **self._live_fetchers(items),
         )
         self.assertEqual(1, stats_lim1['applied_components'])
         self.assertEqual(1, stats_lim1['applied_relinks'])
@@ -444,10 +460,9 @@ class StrictPathSwapAndOnlineTests(unittest.TestCase):
         for it in stale_items:
             if it['id'] == 'idA':
                 it['md5Checksum'] = '0' * 32
-        stale_tree = build_remote_tree(stale_items, drive_id=self.drive_id)
         statuses_stale, stats_stale = apply_plan_components(
             self.connection, plan, drive_id=self.drive_id, scan_roots=self.scan_roots,
-            remote_by_id={i['id']: i for i in stale_items}, remote_tree=stale_tree, rehash_disk=True,
+            remote_by_id={i['id']: i for i in stale_items}, rehash_disk=True, **self._live_fetchers(stale_items),
         )
         self.assertEqual(0, stats_stale['applied_components'])
         self.assertTrue(statuses_stale[lidA].startswith('skipped_revalidation:'))
@@ -456,7 +471,7 @@ class StrictPathSwapAndOnlineTests(unittest.TestCase):
         self.cursor.execute("UPDATE files SET webContentLink='https://drive.google.com/file/d/outro/view' WHERE file_id=?", (lidA,))
         statuses_db, stats_db = apply_plan_components(
             self.connection, plan, drive_id=self.drive_id, scan_roots=self.scan_roots,
-            remote_by_id=remote_by_id, remote_tree=tree, rehash_disk=False,
+            remote_by_id=remote_by_id, rehash_disk=False, **self._live_fetchers(items),
         )
         self.assertEqual(0, stats_db['applied_components'])
         self.assertEqual('skipped_db:local_db_changed_since_plan', statuses_db[lidA])
@@ -467,7 +482,7 @@ class StrictPathSwapAndOnlineTests(unittest.TestCase):
         pathA.write_bytes(b'conteudo-modif!')  # mesmo tamanho de b1 (15 bytes), MD5 diferente!
         statuses_disk, stats_disk = apply_plan_components(
             self.connection, plan, drive_id=self.drive_id, scan_roots=self.scan_roots,
-            remote_by_id=remote_by_id, remote_tree=tree, rehash_disk=True,
+            remote_by_id=remote_by_id, rehash_disk=True, **self._live_fetchers(items),
         )
         self.assertEqual(0, stats_disk['applied_components'])
         self.assertEqual('skipped_revalidation:hash_divergente_na_rechecagem', statuses_disk[lidA])
@@ -532,7 +547,7 @@ class StrictPathSwapAndOnlineTests(unittest.TestCase):
 
         statuses, stats = apply_plan_components(
             self.connection, plan, drive_id=self.drive_id, scan_roots=self.scan_roots,
-            remote_by_id=remote_by_id, remote_tree=tree, audit_rows=rows,
+            remote_by_id=remote_by_id, audit_rows=rows, **self._live_fetchers(items),
         )
         self.assertEqual(1, stats['applied_components'])
         self.assertEqual(1, stats['applied_relinks'])
@@ -565,8 +580,8 @@ class StrictPathSwapAndOnlineTests(unittest.TestCase):
         with self.assertRaises(RevalidationCancelled):
             apply_plan_components(
                 self.connection, plan, drive_id=self.drive_id, scan_roots=self.scan_roots,
-                remote_by_id=remote_by_id, remote_tree=tree,
-                cancel_check=lambda: True, audit_rows=rows,
+                remote_by_id=remote_by_id,
+                cancel_check=lambda: True, audit_rows=rows, **self._live_fetchers(items),
             )
         cur_link = self.cursor.execute("SELECT webContentLink FROM files WHERE file_id=?", (lid,)).fetchone()[0]
         self.assertIn('id_antigo', cur_link)
@@ -705,6 +720,194 @@ class StrictPathSwapAndOnlineTests(unittest.TestCase):
         by_lid = {r.local_file_id: r for r in rows}
         self.assertEqual('relink_conflict', by_lid[lid_in].status)
         self.assertEqual([], plan['components'])
+
+    def test_offline_remote_tree_is_never_accepted_for_apply_without_live_drive(self):
+        data = b'conteudo-somente-ao-vivo'
+        items = [
+            self._drive_folder('f1', '2020', self.drive_id),
+            self._drive_file('id1', 'foto.jpg', 'f1', data),
+        ]
+        lid, _ = self._add_local(r'2020\foto.jpg', data, drive_id='id_velho')
+        rows, plan, _, remote_by_id, tree = run_audit_pipeline(
+            self.connection, items, self.drive_id, self.scan_roots, hash_mode='suspects',
+        )
+        statuses, stats = apply_plan_components(
+            self.connection, plan, drive_id=self.drive_id, scan_roots=self.scan_roots,
+            remote_by_id=remote_by_id, remote_tree=tree, audit_rows=rows,
+        )
+        self.assertEqual(0, stats['applied_components'])
+        self.assertEqual(1, stats['skipped_stale_components'])
+        self.assertEqual('skipped_revalidation:sem_credencial_drive_para_revalidacao', statuses[lid])
+        cur_link = self.cursor.execute("SELECT webContentLink FROM files WHERE file_id=?", (lid,)).fetchone()[0]
+        self.assertIn('id_velho', cur_link)
+
+    def test_cli_refuses_inventory_or_missing_token_for_writes_but_allows_readonly_inventory(self):
+        import json
+        from unittest.mock import patch
+
+        data = b'cli-teste-inventario-offline'
+        items = [
+            self._drive_folder('f1', '2020', self.drive_id),
+            self._drive_file('id1', 'foto.jpg', 'f1', data),
+        ]
+        temp_base = Path(self.temp_dir.name)
+        db_file = temp_base / 'temp_cli.db'
+        conn = sqlite3.connect(str(db_file))
+        try:
+            conn.execute(
+                "CREATE TABLE files (file_id TEXT PRIMARY KEY, name TEXT, path TEXT, size INTEGER, source TEXT, webContentLink TEXT)"
+            )
+            conn.execute("CREATE TABLE search_index (file_id TEXT, source TEXT)")
+            full = self.root / '2020' / 'foto.jpg'
+            full.parent.mkdir(parents=True, exist_ok=True)
+            full.write_bytes(data)
+            lid = str(full).lower()
+            conn.execute(
+                "INSERT INTO files VALUES (?, 'foto.jpg', ?, ?, 'local', ?)",
+                (lid, str(full), len(data), 'https://drive.google.com/file/d/id_velho/view'),
+            )
+            conn.commit()
+            _, plan, _, _, _ = run_audit_pipeline(
+                conn, items, self.drive_id, self.scan_roots, hash_mode='suspects',
+            )
+        finally:
+            conn.close()
+
+        settings_file = temp_base / 'settings.json'
+        settings_file.write_text(
+            json.dumps({'production_drive_id': self.drive_id, 'sandbox_mode': False, 'scan_paths': [str(self.root)]}),
+            encoding='utf-8',
+        )
+        inv_file = temp_base / 'drive_inventory.json.gz'
+        save_inventory(inv_file, self.drive_id, items)
+        plan_file = temp_base / 'relink_plan.json'
+        plan_file.write_text(json.dumps(plan), encoding='utf-8')
+        missing_token = temp_base / 'nao_existe_token.json'
+        out_dir = temp_base / 'out'
+
+        for cli_args in (
+            ['prog', '--db', str(db_file), '--settings', str(settings_file), '--token', str(missing_token),
+             '--inventory', str(inv_file), '--apply-plan', str(plan_file), '--output-dir', str(out_dir)],
+            ['prog', '--db', str(db_file), '--settings', str(settings_file), '--token', str(missing_token),
+             '--apply-plan', str(plan_file), '--output-dir', str(out_dir)],
+            ['prog', '--db', str(db_file), '--settings', str(settings_file), '--token', str(missing_token),
+             '--inventory', str(inv_file), '--hash-mode', 'suspects', '--apply', '--output-dir', str(out_dir)],
+        ):
+            with patch.object(sys, 'argv', cli_args):
+                with self.assertRaises(RuntimeError):
+                    revalidation_main()
+
+        # Modo somente leitura com --inventory continua funcionando offline (e retorna 1 pois ha proposta para revisao).
+        readonly_args = [
+            'prog', '--db', str(db_file), '--settings', str(settings_file), '--token', str(missing_token),
+            '--inventory', str(inv_file), '--hash-mode', 'suspects', '--output-dir', str(out_dir),
+        ]
+        with patch.object(sys, 'argv', readonly_args):
+            code = revalidation_main()
+        self.assertEqual(1, code)
+
+        # Banco permanece inalterado (ainda aponta para id_velho).
+        check_conn = sqlite3.connect(str(db_file))
+        try:
+            link = check_conn.execute("SELECT webContentLink FROM files WHERE file_id=?", (lid,)).fetchone()[0]
+            self.assertIn('id_velho', link)
+        finally:
+            check_conn.close()
+
+    def test_legacy_plan_with_clears_missing_clear_details_is_refused_and_preserves_updated_link(self):
+        import copy
+
+        same = b'mesmo-conteudo-limpeza-legada'
+        items = [
+            self._drive_folder('f05', '2005', self.drive_id),
+            self._drive_folder('f10', '2010', self.drive_id),
+            self._drive_file('id05', 'agui.jpg', 'f05', same),
+            self._drive_file('id10', 'agui.jpg', 'f10', same),
+        ]
+        lid05, _ = self._add_local(r'2005\agui.jpg', same, drive_id='id10')
+        lid10, _ = self._add_local(r'2010\agui.jpg', same, drive_id='id10')
+        lid_p2, _ = self._add_local(r'2010\agui (2).jpg', same, drive_id='id10')
+
+        rows, plan, _, remote_by_id, _ = run_audit_pipeline(
+            self.connection, items, self.drive_id, self.scan_roots, hash_mode='suspects',
+        )
+        # Simula que o vinculo de lid_p2 ja foi corrigido externamente depois da previa.
+        self.cursor.execute(
+            "UPDATE files SET webContentLink='https://drive.google.com/file/d/id_ja_corrigido/view' WHERE file_id=?",
+            (lid_p2,),
+        )
+
+        # 1) Plano antigo sem clear_details deve ser recusado e nao pode apagar id_ja_corrigido.
+        legacy_no_details = copy.deepcopy(plan)
+        del legacy_no_details['components'][0]['clear_details']
+        with self.assertRaises(ValueError):
+            validate_plan_clear_details(legacy_no_details)
+        with self.assertRaises(ValueError):
+            apply_plan_components(
+                self.connection, legacy_no_details, drive_id=self.drive_id, scan_roots=self.scan_roots,
+                remote_by_id=remote_by_id, audit_rows=rows, **self._live_fetchers(items),
+            )
+        cur_p2 = self.cursor.execute("SELECT webContentLink FROM files WHERE file_id=?", (lid_p2,)).fetchone()[0]
+        self.assertIn('id_ja_corrigido', cur_p2)
+
+        # 2) Plano com clear_details mas old_drive_id vazio tambem deve ser recusado.
+        legacy_empty_old = copy.deepcopy(plan)
+        legacy_empty_old['components'][0]['clear_details'][0]['old_drive_id'] = ''
+        with self.assertRaises(ValueError):
+            apply_plan_components(
+                self.connection, legacy_empty_old, drive_id=self.drive_id, scan_roots=self.scan_roots,
+                remote_by_id=remote_by_id, audit_rows=rows, **self._live_fetchers(items),
+            )
+        cur_p2 = self.cursor.execute("SELECT webContentLink FROM files WHERE file_id=?", (lid_p2,)).fetchone()[0]
+        self.assertIn('id_ja_corrigido', cur_p2)
+
+        # 3) Plano novo valido com clear_details detecta a mudanca no banco e pula o componente sem apagar.
+        statuses, stats = apply_plan_components(
+            self.connection, plan, drive_id=self.drive_id, scan_roots=self.scan_roots,
+            remote_by_id=remote_by_id, audit_rows=rows, **self._live_fetchers(items),
+        )
+        self.assertEqual(0, stats['applied_clears'])
+        self.assertEqual(1, stats['skipped_stale_components'])
+        self.assertEqual('skipped_db:clear_row_changed_in_db', statuses[lid_p2])
+        cur_p2 = self.cursor.execute("SELECT webContentLink FROM files WHERE file_id=?", (lid_p2,)).fetchone()[0]
+        self.assertIn('id_ja_corrigido', cur_p2)
+
+    def test_exit_code_for_revalidation_reflects_alerts_and_rejections(self):
+        self.assertEqual(0, exit_code_for_revalidation({
+            'applied': True, 'applied_components': 5, 'deferred_components': 0,
+            'skipped_stale_components': 0, 'blocked_conflicts_count': 0, 'online_only_pending_count': 0,
+            'status_counts': {'trusted_metadata': 10, 'valid_hash_relinked': 5, 'relinked_away': 1},
+        }))
+        # Mesmo com todos os reparos aprovados aplicados, pendencias em status_counts devem retornar codigo 1!
+        self.assertEqual(1, exit_code_for_revalidation({
+            'applied': True, 'applied_components': 5, 'deferred_components': 0,
+            'skipped_stale_components': 0, 'blocked_conflicts_count': 0, 'online_only_pending_count': 0,
+            'status_counts': {'trusted_metadata': 10, 'remote_missing': 2, 'hash_mismatch': 1},
+        }))
+        self.assertEqual(1, exit_code_for_revalidation({
+            'applied': True, 'applied_components': 4, 'deferred_components': 0,
+            'skipped_stale_components': 1, 'blocked_conflicts_count': 0, 'online_only_pending_count': 0,
+        }))
+        self.assertEqual(1, exit_code_for_revalidation({
+            'applied': True, 'applied_components': 4, 'deferred_components': 2,
+            'skipped_stale_components': 0, 'blocked_conflicts_count': 0, 'online_only_pending_count': 0,
+        }))
+        self.assertEqual(1, exit_code_for_revalidation({
+            'applied': True, 'applied_components': 4, 'deferred_components': 0,
+            'skipped_stale_components': 0, 'blocked_conflicts_count': 3, 'online_only_pending_count': 0,
+        }))
+        self.assertEqual(1, exit_code_for_revalidation({
+            'applied': True, 'applied_components': 4, 'deferred_components': 0,
+            'skipped_stale_components': 0, 'blocked_conflicts_count': 0, 'online_only_pending_count': 1,
+        }))
+        self.assertEqual(0, exit_code_for_revalidation({
+            'applied': False, 'proposed_components_count': 0, 'blocked_conflicts_count': 0,
+            'online_only_pending_count': 0, 'status_counts': {'trusted_metadata': 10},
+        }))
+        self.assertEqual(1, exit_code_for_revalidation({
+            'applied': False, 'proposed_components_count': 0, 'blocked_conflicts_count': 0,
+            'online_only_pending_count': 0, 'status_counts': {'trusted_metadata': 10, 'remote_missing': 1},
+        }))
 
 
 if __name__ == '__main__':

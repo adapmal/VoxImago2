@@ -138,6 +138,86 @@ class DatabaseHealthTests(unittest.TestCase):
             )
             self.assertEqual(1, len(backups))
 
+    def test_health_dialog_reports_applied_deferred_blocked_and_never_masks_rejections(self):
+        import json
+        os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+        from PyQt6.QtWidgets import QApplication
+        from src.ui.database_health_dialog import DatabaseHealthDialog
+
+        app = QApplication.instance() or QApplication([])
+        self.__class__._qt_app = app
+        dialog = DatabaseHealthDialog()
+        try:
+            # 1) Mesmo que um script antigo retorne codigo 0, itens pulados/adiados/bloqueados impedem "sem alertas".
+            payload_rejected = {
+                'applied': True,
+                'applied_components': 10,
+                'applied_relinks': 9,
+                'applied_confirmations': 1,
+                'applied_clears': 0,
+                'deferred_components': 2,
+                'skipped_stale_components': 1,
+                'blocked_conflicts_count': 3,
+                'online_only_pending_count': 4,
+            }
+            raw_line = '[Resultado] ' + json.dumps(payload_rejected) + '\n'
+            # Simula chegada fragmentada em dois blocos no meio da linha JSON.
+            dialog._raw_output_chunks = [raw_line[:25], raw_line[25:]]
+            dialog._process_finished(0, None)
+            text_0 = dialog.output.toPlainText()
+            self.assertIn('aplicados=10 componente(s)', text_0)
+            self.assertIn('adiados=2', text_0)
+            self.assertIn('bloqueados=4 (pulados na revalidacao/BD=1, conflitos bloqueados=3)', text_0)
+            self.assertIn('pendentes online=4', text_0)
+            self.assertIn('Operacao concluida com alertas/itens para revisao.', text_0)
+            self.assertNotIn('Operacao concluida sem alertas.', text_0)
+
+            # 2) Execucao limpa com codigo 0 e zero pendencias/rejeicoes exibe contadores e "sem alertas".
+            dialog.output.clear()
+            payload_clean = {
+                'applied': True,
+                'applied_components': 5,
+                'applied_relinks': 5,
+                'applied_confirmations': 0,
+                'applied_clears': 0,
+                'deferred_components': 0,
+                'skipped_stale_components': 0,
+                'blocked_conflicts_count': 0,
+                'online_only_pending_count': 0,
+            }
+            dialog._raw_output_chunks = ['[Resultado] ' + json.dumps(payload_clean) + '\n']
+            dialog._process_finished(0, None)
+            text_clean = dialog.output.toPlainText()
+            self.assertIn('aplicados=5 componente(s)', text_clean)
+            self.assertIn('adiados=0', text_clean)
+            self.assertIn('bloqueados=0', text_clean)
+            self.assertIn('Operacao concluida sem alertas.', text_clean)
+
+            # 3) Reparos aplicados sem rejeicoes, mas com pendencias remanescentes em status_counts (remote_missing/hash_mismatch).
+            dialog.output.clear()
+            payload_audit_pendencies = {
+                'applied': True,
+                'applied_components': 5,
+                'applied_relinks': 5,
+                'applied_confirmations': 0,
+                'applied_clears': 0,
+                'deferred_components': 0,
+                'skipped_stale_components': 0,
+                'blocked_conflicts_count': 0,
+                'online_only_pending_count': 0,
+                'status_counts': {'trusted_metadata': 50, 'remote_missing': 3, 'hash_mismatch': 2},
+            }
+            dialog._raw_output_chunks = ['[Resultado] ' + json.dumps(payload_audit_pendencies) + '\n']
+            dialog._process_finished(1, None)
+            text_pend = dialog.output.toPlainText()
+            self.assertIn('pendencias da auditoria=5', text_pend)
+            self.assertIn('Reparos selecionados concluidos; consulte as pendencias da auditoria.', text_pend)
+            self.assertNotIn('Operacao concluida sem alertas.', text_pend)
+        finally:
+            dialog.close()
+            dialog.deleteLater()
+            app.processEvents()
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

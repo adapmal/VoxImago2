@@ -107,14 +107,20 @@ class ShortcutMigrationDialog(QDialog):
         layout.addWidget(self.details)
         footer = QHBoxLayout()
         self.execute = QPushButton('Executar selecionados / retomar')
+        self.cleanup_button = QPushButton('🧹 Revisar e limpar pastas de origem…')
+        self.cleanup_button.setToolTip(
+            'Ação separada: revisa e envia à Lixeira apenas pastas que contenham somente atalhos verificados.'
+        )
         self.close_button = QPushButton('Fechar')
         footer.addWidget(self.execute)
+        footer.addWidget(self.cleanup_button)
         footer.addStretch()
         footer.addWidget(self.close_button)
         layout.addLayout(footer)
         self.analyze.clicked.connect(self._analyze)
         self.resume.clicked.connect(self._resume)
         self.execute.clicked.connect(self._execute)
+        self.cleanup_button.clicked.connect(self._open_cleanup)
         self.cancel.clicked.connect(lambda: self.worker.cancel() if self.worker else None)
         self.close_button.clicked.connect(self.accept)
         self.previous.clicked.connect(lambda: self._change_page(-1))
@@ -234,7 +240,7 @@ class ShortcutMigrationDialog(QDialog):
     def _buttons(self):
         for widget in (self.source, self.destination, self.analyze, self.history, self.resume,
                        self.table, self.select_all, self.select_none, self.mark_selected, self.unmark_selected,
-                       self.access, self.close_button):
+                       self.access, self.cleanup_button, self.close_button):
             widget.setEnabled(not self.busy)
         self.cancel.setEnabled(self.busy)
         count = len(self.plan['items']) if self.plan else 0
@@ -246,6 +252,20 @@ class ShortcutMigrationDialog(QDialog):
         cfg = ConfigManager()
         self.execute.setEnabled(not self.busy and scope_matches and bool(self.selected) and self.access.isChecked()
                                 and not cfg.is_read_only() and not cfg.is_sandbox())
+
+    def _open_cleanup(self):
+        if self.busy:
+            return
+        from types import SimpleNamespace
+        from src.ui.source_folder_cleanup_dialog import SourceFolderCleanupDialog
+        dlg = SourceFolderCleanupDialog(
+            self,
+            indexer=SimpleNamespace(db_name=self.db_name),
+            drive_service=self.service,
+            initial_source=self.source.text().strip(),
+            initial_migration_job=self.plan['id'] if self.plan else '',
+        )
+        dlg.exec()
 
     def _analyze(self):
         if not self.source.text().strip() or not self.destination.text().strip():
@@ -261,7 +281,8 @@ class ShortcutMigrationDialog(QDialog):
                                 'Serão criados atalhos na origem e os originais serão movidos. '
                                 'Duplicatas irão para Banco_Apagado/APAGAR. As etapas concluídas não são desfeitas '
                                 'ao cancelar. Atalhos existentes permanecem intactos.\n\n'
-                                'Evite editar estes arquivos por outras máquinas durante a execução.',
+                                'Execute a incorporação desta mesma origem em apenas um computador por vez '
+                                'e evite editar estes arquivos durante a execução.',
                                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                                 QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
             return

@@ -221,15 +221,39 @@ class QueueCloud:
             fid = saved_id or extract_drive_file_id((row or {}).get('webContentLink'))
             validation = catalog.validation(item.path)
             if validation and validation['status'] not in VALIDATED_LINK_STATUSES:
-                raise ValueError('Vínculo local/Drive bloqueado pela revalidação. Revise antes de executar.')
+                status_reasons = {
+                    'remote_missing': 'o ID salvo não existe mais no Drive (arquivo movido, renomeado ou deduplicado)',
+                    'local_missing': 'arquivo local ausente no disco',
+                    'name_mismatch': 'o nome local difere do nome no Drive (ex.: sufixo (1)/(2) do InSync)',
+                    'size_mismatch': 'o tamanho local difere do arquivo no Drive',
+                    'md5_mismatch': 'o conteúdo (MD5) difere do arquivo no Drive',
+                    'ambiguous': 'há mais de um arquivo candidato no Drive',
+                }
+                reason = status_reasons.get(validation['status']) or validation.get('details') or validation['status']
+                raise ValueError(f'Vínculo local/Drive bloqueado pela revalidação ({reason}). Revise antes de executar.')
             if validation:
                 if fid and fid != validation['drive_id']:
                     raise ValueError('IDs do vínculo divergem; execução bloqueada.')
                 fid = validation['drive_id']
             parent = self.folder(os.path.dirname(item.path))
-            matches = self.children(parent, os.path.basename(item.path))
-            if len(matches) != 1 or (fid and matches[0]['id'] != fid):
-                raise ValueError('Nome local ambíguo ou vínculo divergente nesta pasta do Drive. Revise antes de executar.')
+            local_name = os.path.basename(item.path)
+            matches = self.children(parent, local_name)
+            if len(matches) == 0:
+                raise ValueError(
+                    f'Arquivo "{local_name}" não encontrado com este nome na pasta do Drive '
+                    '(possível sufixo (1)/(2) do InSync, cópia local órfã ou arquivo já removido/renomeado no Drive). '
+                    'Revise antes de executar.'
+                )
+            if len(matches) > 1:
+                raise ValueError(
+                    f'Há {len(matches)} arquivos com o mesmo nome "{local_name}" nesta pasta do Drive (nome ambíguo). '
+                    'Desambigue antes de executar.'
+                )
+            if fid and matches[0]['id'] != fid:
+                raise ValueError(
+                    f'O arquivo "{local_name}" nesta pasta do Drive tem ID diferente do vínculo local salvo '
+                    '(vínculo divergente). Revalide antes de executar.'
+                )
             if not fid:
                 fid = matches[0]['id']
             remote = self.get(fid)

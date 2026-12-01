@@ -1606,25 +1606,12 @@ def _verify_live_drive_proposal(
     cancel_check=None,
     _cache=None,
 ):
-    """Revalida candidatos no Drive antes de gravar (prioriza consulta ao vivo sobre inventario inicial)."""
+    """Revalida candidatos ao vivo no Drive antes de gravar (nunca aceita inventario offline)."""
+    del remote_tree  # Inventarios salvos servem apenas para analise; gravacoes exigem consulta ao vivo.
     if cancel_check and cancel_check():
         raise RevalidationCancelled('Operacao cancelada durante revalidacao no Drive.')
 
-    has_live_drive = bool(access_token or item_fetcher or children_fetcher)
-    if not has_live_drive and remote_tree is not None:
-        node = remote_tree.nodes.get(prop['new_drive_id'])
-        target = remote_tree.unique_by_path.get(node.parts_fold) if (node and node.verified) else None
-        if not node or not node.verified or not target or target['id'] != prop['new_drive_id']:
-            return False, 'destino_invalido_ou_ambiguo_no_drive'
-        if positive_int(target.get('size')) != int(prop['local_size']):
-            return False, 'tamanho_drive_divergente'
-        if (target.get('md5Checksum') or '').lower() != prop['remote_md5'].lower():
-            return False, 'md5_drive_divergente'
-        rel = extract_local_rel_parts(prop['local_path'], scan_roots)
-        if not rel or rel != node.parts_fold:
-            return False, 'caminho_local_divergente'
-        return True, ''
-
+    has_live_drive = bool(access_token or (item_fetcher and children_fetcher))
     if not has_live_drive:
         return False, 'sem_credencial_drive_para_revalidacao'
 
@@ -1807,6 +1794,83 @@ def write_summary(path, rows, *, inventory_count, stale_count, hash_budget, appl
     return payload
 
 
+HEALTHY_AUDIT_STATUSES = frozenset({
+    'trusted_metadata',
+    'valid_hash',
+    'valid_hash_relinked',
+})
+RESOLVED_AFTER_APPLY_STATUSES = HEALTHY_AUDIT_STATUSES | frozenset({'relinked_away'})
+
+
+def unresolved_audit_status_count(summary):
+    """Conta itens em status_counts que continuam com pendencia/alerta de auditoria."""
+    if not isinstance(summary, dict):
+        return 0
+    status_counts = summary.get('status_counts') or {}
+    allowed = RESOLVED_AFTER_APPLY_STATUSES if summary.get('applied') else HEALTHY_AUDIT_STATUSES
+    return sum(
+        int(count or 0)
+        for status_name, count in status_counts.items()
+        if int(count or 0) > 0 and status_name not in allowed
+    )
+
+
+def validate_plan_clear_details(plan):
+    """Recusa planos antigos/incompletos com limpezas sem clear_details/old_drive_id."""
+    if not isinstance(plan, dict):
+        raise ValueError('Plano invalido: esperado objeto JSON.')
+    for comp in plan.get('components', []):
+        clears = list(comp.get('clears', []) or ())
+        if not clears:
+            continue
+        details = comp.get('clear_details')
+        if not isinstance(details, list):
+            raise ValueError(
+                'Plano antigo/incompleto com limpezas sem clear_details. '
+                'Gere uma nova analise antes de aplicar.'
+            )
+        by_lid = {
+            c.get('local_file_id'): (c.get('old_drive_id') or '').strip()
+            for c in details
+            if isinstance(c, dict) and c.get('local_file_id')
+        }
+        for clear_lid in clears:
+            if not clear_lid or not by_lid.get(clear_lid):
+                raise ValueError(
+                    'Plano antigo/incompleto com limpezas sem old_drive_id em clear_details. '
+                    'Gere uma nova analise antes de aplicar.'
+                )
+
+
+def exit_code_for_revalidation(summary):
+    """Retorna 0 apenas quando nao ha itens pulados, adiados, bloqueados ou pendencias na auditoria."""
+    if not isinstance(summary, dict):
+        return 1
+    if unresolved_audit_status_count(summary) > 0:
+        return 1
+    if summary.get('applied'):
+        has_alerts = any(
+            int(summary.get(key, 0) or 0) > 0
+            for key in (
+                'skipped_stale_components',
+                'deferred_components',
+                'blocked_conflicts_count',
+                'online_only_pending_count',
+            )
+        )
+        return 1 if has_alerts else 0
+    if any(
+        int(summary.get(key, 0) or 0) > 0
+        for key in (
+            'proposed_components_count',
+            'blocked_conflicts_count',
+            'online_only_pending_count',
+        )
+    ):
+        return 1
+    return 0
+
+
 def apply_plan_components(
     connection,
     plan,
@@ -1826,7 +1890,8 @@ def apply_plan_components(
     prune_stale=False,
     audit_rows=(),
 ):
-    """Aplica componentes atomicos apos revalidar Drive, disco e SQLite."""
+    """Aplica componentes atomicos apos revalidar Drive ao vivo, disco e SQLite."""
+    validate_plan_clear_details(plan)
     components = plan.get('components', [])
     selected_comps, deferred_comps = select_components_within_limit(components, limit)
     apply_statuses = {}
@@ -1993,7 +2058,11 @@ def apply_plan_components(
                     db_ok, db_fail = False, 'clear_row_missing_in_db'
                     break
                 cur_clear_did = extract_drive_file_id(row_db[1]) or ''
-                if clear_lid in expected_clear_did and cur_clear_did != expected_clear_did[clear_lid]:
+                expected_did = expected_clear_did.get(clear_lid, '')
+                if not expected_did:
+                    db_ok, db_fail = False, 'legacy_plan_missing_clear_details'
+                    break
+                if cur_clear_did != expected_did:
                     db_ok, db_fail = False, 'clear_row_changed_in_db'
                     break
 
@@ -2313,63 +2382,67 @@ def main():
     backup_path = output_dir / f'{db_path.stem}-before-revalidation-{stamp}.db'
 
     try:
+        if args.inventory and (args.apply or args.apply_plan):
+            raise RuntimeError(
+                'Inventarios salvos (--inventory) sao permitidos apenas em modo somente leitura (analise). '
+                'Para gravar alteracoes (--apply ou --apply-plan), execute conectado ao Google Drive sem --inventory.'
+            )
+        if (args.apply or args.apply_plan) and not os.path.exists(args.token):
+            raise RuntimeError(
+                f'Aplicacao de alteracoes exige autenticacao ativa no Google Drive; token ausente: {args.token}'
+            )
+
         if args.apply_plan:
             plan = json.loads(Path(args.apply_plan).read_text(encoding='utf-8'))
             if plan.get('drive_id') and plan.get('drive_id') != drive_id:
                 raise RuntimeError('Plano pertence a outro Drive ID.')
+            validate_plan_clear_details(plan)
             plan_roots = tuple(plan.get('scan_roots') or ()) or scan_roots
+            access_token = TokenState(
+                args.token,
+                refresh_access_token(args.token, cancel_check=is_cancelled),
+                cancel_check=is_cancelled,
+            )
             backup_database(db_path, backup_path, cancel_check=is_cancelled)
-            remote_by_id = None
-            remote_tree = None
-            access_token = None
-            if args.inventory:
-                items = load_inventory(Path(args.inventory), drive_id)
-                remote_by_id = {i['id']: i for i in items if not i.get('trashed')}
-                remote_tree = build_remote_tree(items, drive_id=drive_id)
-            if os.path.exists(args.token):
-                access_token = TokenState(
-                    args.token,
-                    refresh_access_token(args.token, cancel_check=is_cancelled),
-                    cancel_check=is_cancelled,
-                )
 
             connection = sqlite3.connect(str(db_path), timeout=30)
             connection.execute('PRAGMA busy_timeout=30000')
             try:
-                stale_ids = []
-                if args.prune_stale_drive_cache and remote_by_id is not None:
-                    stale_ids = stale_drive_cache_ids(connection.cursor(), set(remote_by_id))
                 apply_statuses, apply_stats = apply_plan_components(
                     connection,
                     plan,
                     drive_id=drive_id,
                     scan_roots=plan_roots,
-                    remote_by_id=remote_by_id,
-                    remote_tree=None if access_token else remote_tree,
+                    remote_by_id=None,
+                    remote_tree=None,
                     access_token=access_token,
                     cancel_check=is_cancelled,
                     limit=args.limit,
                     allow_online=args.allow_online_hashes,
                     rehash_disk=True,
-                    stale_ids=stale_ids,
-                    prune_stale=args.prune_stale_drive_cache,
+                    stale_ids=(),
+                    prune_stale=False,
                 )
             finally:
                 connection.close()
             proposed_path = output_dir / 'proposed_relinks.csv'
             write_proposed_csv(proposed_path, plan, apply_statuses)
             summary_path = output_dir / 'summary.json'
+            summary_payload = dict(
+                created_at=datetime.now().isoformat(timespec='seconds'),
+                applied=True,
+                mode='apply_plan',
+                source_plan=str(args.apply_plan),
+                blocked_conflicts_count=len(plan.get('blocked_conflicts', [])),
+                online_only_pending_count=0,
+                **apply_stats,
+            )
             with open(summary_path, 'w', encoding='utf-8') as s:
-                json.dump(
-                    dict(created_at=datetime.now().isoformat(timespec='seconds'),
-                         applied=True, mode='apply_plan', source_plan=str(args.apply_plan),
-                         **apply_stats),
-                    s, ensure_ascii=False, indent=2,
-                )
-            print('[Resultado] ' + json.dumps(apply_stats, ensure_ascii=False), flush=True)
+                json.dump(summary_payload, s, ensure_ascii=False, indent=2)
+            print('[Resultado] ' + json.dumps(summary_payload, ensure_ascii=False), flush=True)
             print(f'[Propostos] {proposed_path}', flush=True)
             print(f'[Resumo] {summary_path}', flush=True)
-            return 0
+            return exit_code_for_revalidation(summary_payload)
 
         backup_database(db_path, backup_path, cancel_check=is_cancelled)
 
@@ -2378,12 +2451,6 @@ def main():
             inventory_path = Path(args.inventory)
             items = load_inventory(inventory_path, drive_id)
             print(f'[Drive] inventario reutilizado: {len(items):,}', flush=True)
-            if args.apply and os.path.exists(args.token):
-                access_token = TokenState(
-                    args.token,
-                    refresh_access_token(args.token, cancel_check=is_cancelled),
-                    cancel_check=is_cancelled,
-                )
         else:
             access_token = TokenState(
                 args.token,
@@ -2431,7 +2498,7 @@ def main():
                     drive_id=drive_id,
                     scan_roots=scan_roots,
                     remote_by_id=remote_by_id,
-                    remote_tree=None if access_token else remote_tree,
+                    remote_tree=None,
                     access_token=access_token,
                     cancel_check=is_cancelled,
                     limit=args.limit,
@@ -2464,7 +2531,7 @@ def main():
                 print('[Modo] SOMENTE LEITURA; nenhuma alteracao aplicada.', flush=True)
         finally:
             connection.close()
-        return 0
+        return exit_code_for_revalidation(summary)
     except RevalidationCancelled as exc:
         print(f'[Cancelado] {exc}', flush=True)
         return 130
