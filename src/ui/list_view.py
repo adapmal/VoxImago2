@@ -4,9 +4,10 @@ Visualizador de lista de arquivos personalizado com menu de contexto e funcional
 
 import os
 from PyQt6.QtWidgets import QListView, QMenu, QApplication, QAbstractItemView
-from PyQt6.QtCore import Qt, QMimeData, pyqtSignal
+from PyQt6.QtCore import Qt, QMimeData, pyqtSignal, QUrl
 from PyQt6.QtGui import QDrag, QCursor
 from src.ui.quick_preview import open_quick_preview_dialog
+from src.utils.staging_schema import physical_item_path
 
 
 class FileListView(QListView):
@@ -25,6 +26,7 @@ class FileListView(QListView):
         self.setMovement(QListView.Movement.Static)
         self.setWrapping(True)
         self.setWordWrap(True)
+        self.setDefaultDropAction(Qt.DropAction.CopyAction)
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.customContextMenuRequested.connect(self.show_context_menu)
         self.drag_start_position = None
@@ -190,7 +192,7 @@ class FileListView(QListView):
         if self.drag_start_position is not None:
             if (event.pos() - self.drag_start_position).manhattanLength() > QApplication.startDragDistance():
                 self._pressed_selected_index = None
-                self.startDrag(Qt.DropAction.MoveAction | Qt.DropAction.CopyAction)
+                self.startDrag(Qt.DropAction.CopyAction)
                 self.drag_start_position = None
                 return
         # NÃO chama super().mouseMoveEvent() quando o botão esquerdo está pressionado para evitar a seleção por polígono/retângulo (rubberband)
@@ -227,13 +229,27 @@ class FileListView(QListView):
 
         mime_data = QMimeData()
         file_items = []
+        urls = []
+        seen_url_keys = set()
         for index in indexes:
             file_item = index.data(Qt.ItemDataRole.UserRole)
             if file_item:
                 file_items.append(file_item)
+                if file_item.get('source') == 'local':
+                    # Usa o caminho físico atual sem ler/abrir/hashear o arquivo (seguro para itens somente online).
+                    local_path = physical_item_path(file_item)
+                    if local_path:
+                        norm_p = os.path.normpath(local_path)
+                        key = os.path.normcase(norm_p)
+                        if key not in seen_url_keys:
+                            seen_url_keys.add(key)
+                            urls.append(QUrl.fromLocalFile(norm_p))
 
-        # Operações de arrastar ficam dentro do VoxImago. URLs de arquivos locais
-        # permitiam ao Explorer mover fisicamente a seleção sem passar pela fila.
+        if urls:
+            mime_data.setUrls(urls)
+
+        # Mantém o payload interno do VoxImago para que a árvore de pastas enfileire movimentos na fila,
+        # enquanto aplicativos externos recebem apenas CopyAction (nunca MoveAction).
         try:
             import json
             mime_data.setData("application/x-voximago-file-items", json.dumps(file_items).encode('utf-8'))
@@ -242,7 +258,7 @@ class FileListView(QListView):
 
         drag = QDrag(self)
         drag.setMimeData(mime_data)
-        drag.exec(Qt.DropAction.MoveAction | Qt.DropAction.CopyAction)
+        drag.exec(Qt.DropAction.CopyAction, Qt.DropAction.CopyAction)
 
     def show_context_menu(self, position):
         clicked_index = self.indexAt(position)

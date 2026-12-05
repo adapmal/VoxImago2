@@ -23,21 +23,27 @@ import stat
 import time
 import unicodedata
 from collections import defaultdict
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from PyQt6.QtCore import QLockFile, QObject, pyqtSignal
+from googleapiclient.errors import HttpError
 
 from src.database.database import FileIndexer, to_canonical_id
+from src.database.search import SearchEngine
+from src.drive.match import normalize_aggressive
 from src.services.drive_retry import execute_drive_read
 from src.services.hash_deduplicator import (
     DedupCancelled,
     FOLDER_MIME,
     escape_query,
+    parse_tags,
     private_service,
 )
+from src.services.name_history import NameHistory
 from src.services.shortcut_migration import MigrationAPI
 from src.services.snapshot_management import assert_queue_empty, local_backup
+from src.services.xray_report import load_xray_report, norm_rel as _xray_norm_rel
 from src.utils.config_manager import ConfigManager
 
 ONLINE_ONLY_ATTRIBUTES = 0x1000 | 0x40000 | 0x400000
@@ -66,6 +72,8 @@ class InsyncSuffixItem:
     remote_md5: str = ''
     status: str = 'blocked'  # eligible | blocked | needs_disambiguation | completed | failed | rolled_back
     reason: str = ''
+    extra_old_names: list[str] = field(default_factory=list)
+    candidate_other_pc_names: list[str] = field(default_factory=list)
 
 
 def _fold(text: str) -> str:
@@ -402,24 +410,94 @@ class PendingTempJournal:
             return {}
         try:
             data = json.loads(self.path.read_text(encoding='utf-8'))
-            return data if isinstance(data, dict) else {}
-        except (OSError, json.JSONDecodeError):
-            return {}
+        except (OSError, json.JSONDecodeError) as exc:
+            raise RuntimeError(
+                f'Diário de nomes temporários ilegível ou corrompido ({self.path}): {exc}. '
+                'O arquivo foi preservado sem alterações; resolva antes de iniciar novas operações.'
+            ) from exc
+        if not isinstance(data, dict):
+            raise RuntimeError(
+                f'Diário de nomes temporários com formato inválido ({self.path}): '
+                'esperado objeto JSON. Preservado sem alterações.'
+            )
+        return data
 
     def save(self, data: dict[str, dict]) -> None:
         tmp = self.path.with_suffix('.json.tmp')
         tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
         os.replace(tmp, self.path)
 
-    def add(self, drive_id: str, orig_name: str, temp_name: str, folder_path: str) -> None:
+    def add(
+        self,
+        drive_id: str,
+        orig_name: str,
+        temp_name: str,
+        folder_path: str,
+        parent_id: str = '',
+        *,
+        stage: str = 'temp_rename',
+        old_names: list[str] | tuple[str, ...] = (),
+        old_local_path: str = '',
+        rel_folder: str = '',
+        shared_drive_id: str = '',
+        drive_web_link: str = '',
+        remote_md5: str = '',
+        size: int = 0,
+    ) -> None:
         data = self.load()
-        data[drive_id] = {
+        entry = {
             'drive_id': drive_id,
             'orig_name': orig_name,
             'temp_name': temp_name,
             'folder_path': folder_path,
+            'parent_id': parent_id,
+            'stage': stage,
             'recorded_at': time.time(),
         }
+        if old_names:
+            entry['old_names'] = [str(n) for n in old_names if str(n or '').strip()]
+        if old_local_path:
+            entry['old_local_path'] = old_local_path
+        if rel_folder:
+            entry['rel_folder'] = rel_folder
+        if shared_drive_id:
+            entry['shared_drive_id'] = shared_drive_id
+        if drive_web_link:
+            entry['drive_web_link'] = drive_web_link
+        if remote_md5:
+            entry['remote_md5'] = remote_md5
+        if size:
+            entry['size'] = int(size)
+        data[drive_id] = entry
+        self.save(data)
+
+    def mark_pending_finalize(self, drive_id: str) -> None:
+        data = self.load()
+        if drive_id in data:
+            data[drive_id]['stage'] = 'pending_finalize'
+            data[drive_id]['restored_in_drive_at'] = time.time()
+            data[drive_id].pop('blocked_reason', None)
+            self.save(data)
+
+    def mark_blocked(self, drive_id: str, reason: str) -> None:
+        data = self.load()
+        if drive_id in data:
+            data[drive_id]['blocked_reason'] = str(reason)
+            data[drive_id]['blocked_at'] = time.time()
+            self.save(data)
+
+    def add_verified_old_names(self, drive_id: str, names: list[str] | tuple[str, ...]) -> None:
+        data = self.load()
+        if drive_id not in data:
+            return
+        cur = list(data[drive_id].get('old_names') or ())
+        seen = {_fold(n) for n in cur}
+        for raw in names:
+            cand = str(raw or '').strip()
+            if cand and _fold(cand) not in seen:
+                cur.append(cand)
+                seen.add(_fold(cand))
+        data[drive_id]['old_names'] = cur
         self.save(data)
 
     def remove(self, drive_id: str) -> None:
@@ -427,6 +505,67 @@ class PendingTempJournal:
         if drive_id in data:
             del data[drive_id]
             self.save(data)
+
+
+def _is_explicit_http_rejection(exc: Exception) -> bool:
+    """Retorna True apenas quando o servidor rejeitou explicitamente a gravação (nada mudou)."""
+    if isinstance(exc, HttpError):
+        try:
+            return int(exc.resp.status) in (400, 401, 403, 404, 412)
+        except (AttributeError, TypeError, ValueError):
+            return False
+    return False
+
+
+def _merge_local_descriptions(new_desc: str, old_desc: str) -> str:
+    """Preserva descrição local sem perder tags quando old_row e new_row coexistem."""
+    new_clean = (new_desc or '').strip()
+    old_clean = (old_desc or '').strip()
+    if not new_clean:
+        return old_desc or ''
+    if not old_clean or new_clean == old_clean:
+        return new_desc or ''
+    existing = parse_tags(new_clean)
+    seen = {t.casefold() for t in existing}
+    missing = [t for t in parse_tags(old_clean) if t.casefold() not in seen]
+    if not missing:
+        return new_desc or ''
+    base = new_clean.rstrip(',;').rstrip()
+    return f'{base}, {", ".join(missing)}' if base else ', '.join(missing)
+
+
+def _assert_safe_restore_target(
+    live_item: dict,
+    orig_name: str,
+    list_children_fn,
+    expected_parent_id: str,
+) -> None:
+    """Garante que o arquivo continua na pasta esperada e que nenhum irmão ocupa orig_name."""
+    if not expected_parent_id:
+        raise RuntimeError(
+            'Registro do diário sem pasta pai (parent_id); restauração automática bloqueada para revisão manual.'
+        )
+    parents = live_item.get('parents') or []
+    if len(parents) != 1:
+        raise RuntimeError('Arquivo sem pasta pai única no Google Drive; restauração bloqueada.')
+    parent_id = parents[0]
+    if parent_id != expected_parent_id:
+        raise RuntimeError('Arquivo mudou de pasta no Google Drive; restauração bloqueada para revisão.')
+    if list_children_fn is None:
+        raise RuntimeError('Verificação de colisões na pasta do Drive indisponível; restauração bloqueada.')
+    siblings = list_children_fn(parent_id)
+    target_f = _fold(orig_name)
+    collisions = [
+        s for s in siblings
+        if s.get('id') != live_item.get('id')
+        and not s.get('trashed')
+        and _fold(s.get('name', '')) == target_f
+    ]
+    if collisions:
+        raise RuntimeError(
+            f'Outro item já ocupa o nome "{orig_name}" nesta pasta do Drive; '
+            'restauração bloqueada para evitar duplicidade.'
+        )
 
 
 def _update_local_db_path_and_link(
@@ -440,53 +579,107 @@ def _update_local_db_path_and_link(
     size: int,
     md5_hex: str,
 ) -> None:
-    """Atualiza o registro local em files, search_index e drive_link_validation após a troca."""
+    """Atualiza o registro local em files, search_index (FTS5) e drive_link_validation preservando metadados."""
     old_id = to_canonical_id(old_local_path)
     new_id = to_canonical_id(new_local_path)
     if not db_name or not os.path.exists(db_name):
         return
+
+    norm_name = SearchEngine(None).normalize_text(new_name) if new_name else ''
+    aggr_name = normalize_aggressive(new_name) if new_name else ''
+
     conn = sqlite3.connect(db_name, timeout=30)
     conn.execute('PRAGMA busy_timeout=30000')
     try:
         cur = conn.cursor()
         cur.execute('BEGIN IMMEDIATE')
-        old_row = cur.execute(
-            "SELECT file_id, name, path, size, modified_time, created_time, mime_type, "
-            "parent_id, description, exif_date_taken FROM files WHERE file_id = ? AND source = 'local'",
-            (old_id,),
-        ).fetchone()
-        new_exists = cur.execute(
-            "SELECT 1 FROM files WHERE file_id = ? AND source = 'local'",
-            (new_id,),
-        ).fetchone()
-        if old_row and not new_exists:
+        file_cols = {row[1] for row in cur.execute("PRAGMA table_info(files)").fetchall()}
+        has_norm_cols = 'name_normalized' in file_cols and 'name_aggressive' in file_cols
+
+        meta_cols = [
+            col for col in ('description', 'starred', 'thumbnailRotation', 'thumbnailPath', 'thumbnailLink')
+            if col in file_cols
+        ]
+        select_cols = ['file_id', *meta_cols]
+        select_sql = f"SELECT {', '.join(select_cols)} FROM files WHERE file_id = ? AND source = 'local'"
+
+        def _fetch_meta(fid: str) -> dict | None:
+            row = cur.execute(select_sql, (fid,)).fetchone()
+            return dict(zip(select_cols, row)) if row else None
+
+        old_row = _fetch_meta(old_id)
+        new_row = _fetch_meta(new_id)
+        effective_desc = ''
+
+        if old_row and not new_row:
+            effective_desc = old_row.get('description') or ''
+            set_parts = ['file_id = ?', 'name = ?', 'path = ?', 'webContentLink = ?']
+            params: list = [new_id, new_name, new_local_path, drive_link]
+            if has_norm_cols:
+                set_parts.extend(['name_normalized = ?', 'name_aggressive = ?'])
+                params.extend([norm_name, aggr_name])
+            params.append(old_id)
             cur.execute(
-                "UPDATE files SET file_id = ?, name = ?, path = ?, webContentLink = ? "
-                "WHERE file_id = ? AND source = 'local'",
-                (new_id, new_name, new_local_path, drive_link, old_id),
+                f"UPDATE files SET {', '.join(set_parts)} WHERE file_id = ? AND source = 'local'",
+                params,
             )
-            has_si = cur.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='search_index'"
-            ).fetchone()
-            if has_si:
-                cur.execute(
-                    "UPDATE search_index SET file_id = ?, name = ?, path = ? "
-                    "WHERE file_id = ? AND source = 'local'",
-                    (new_id, new_name, new_local_path, old_id),
-                )
-        elif new_exists:
+        elif new_row:
+            old_meta = old_row or {}
+            effective_desc = _merge_local_descriptions(
+                new_row.get('description') or '',
+                old_meta.get('description') or '',
+            )
+            set_parts = ['name = ?', 'path = ?', 'webContentLink = ?']
+            params = [new_name, new_local_path, drive_link]
+            if has_norm_cols:
+                set_parts.extend(['name_normalized = ?', 'name_aggressive = ?'])
+                params.extend([norm_name, aggr_name])
+            if 'description' in file_cols:
+                set_parts.append('description = ?')
+                params.append(effective_desc)
+            if 'starred' in file_cols:
+                merged_starred = int(bool(new_row.get('starred')) or bool(old_meta.get('starred')))
+                set_parts.append('starred = ?')
+                params.append(merged_starred)
+            if 'thumbnailRotation' in file_cols:
+                new_rot = int(new_row.get('thumbnailRotation') or 0)
+                old_rot = int(old_meta.get('thumbnailRotation') or 0)
+                set_parts.append('thumbnailRotation = ?')
+                params.append(new_rot if new_rot else old_rot)
+            if 'thumbnailPath' in file_cols:
+                set_parts.append('thumbnailPath = ?')
+                params.append(new_row.get('thumbnailPath') or old_meta.get('thumbnailPath'))
+            if 'thumbnailLink' in file_cols:
+                set_parts.append('thumbnailLink = ?')
+                params.append(new_row.get('thumbnailLink') or old_meta.get('thumbnailLink'))
+            params.append(new_id)
             cur.execute(
-                "UPDATE files SET name = ?, path = ?, webContentLink = ? "
-                "WHERE file_id = ? AND source = 'local'",
-                (new_name, new_local_path, drive_link, new_id),
+                f"UPDATE files SET {', '.join(set_parts)} WHERE file_id = ? AND source = 'local'",
+                params,
             )
             if old_row and old_id != new_id:
                 cur.execute("DELETE FROM files WHERE file_id = ? AND source = 'local'", (old_id,))
-                has_si = cur.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='search_index'"
-                ).fetchone()
-                if has_si:
-                    cur.execute("DELETE FROM search_index WHERE file_id = ? AND source = 'local'", (old_id,))
+
+        has_si = cur.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='search_index'"
+        ).fetchone()
+        if has_si and (old_row or new_row):
+            si_cols = {row[1] for row in cur.execute("PRAGMA table_info(search_index)").fetchall()}
+            cur.execute("DELETE FROM search_index WHERE file_id = ? AND source = 'local'", (old_id,))
+            if new_id != old_id:
+                cur.execute("DELETE FROM search_index WHERE file_id = ? AND source = 'local'", (new_id,))
+            if {'name', 'description', 'normalized_name', 'normalized_description', 'file_id', 'source'} <= si_cols:
+                norm_desc = SearchEngine(None).normalize_text(effective_desc) if effective_desc else ''
+                cur.execute(
+                    "INSERT INTO search_index (name, description, normalized_name, normalized_description, file_id, source) "
+                    "VALUES (?, ?, ?, ?, ?, 'local')",
+                    (new_name, effective_desc, norm_name, norm_desc, new_id),
+                )
+            elif {'file_id', 'name', 'path', 'source'} <= si_cols:
+                cur.execute(
+                    "INSERT INTO search_index (file_id, name, path, source) VALUES (?, ?, ?, 'local')",
+                    (new_id, new_name, new_local_path),
+                )
 
         has_val = cur.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='drive_link_validation'"
@@ -518,6 +711,198 @@ def _update_local_db_path_and_link(
         raise
     finally:
         conn.close()
+
+
+def record_suffix_repair_history(
+    db_name: str,
+    *,
+    drive_id: str,
+    file_id: str,
+    old_names: list[str] | tuple[str, ...],
+    new_name: str,
+    rel_folder: str = '',
+    parent_id: str = '',
+    md5_hex: str = '',
+    size: int = 0,
+    root_label: str = 'Banco de Imagens',
+) -> int:
+    """Registra no histórico portátil de nomes (name_history/history.db) todos os nomes antigos do arquivo."""
+    if not db_name or not file_id or not new_name:
+        return 0
+    seen: set[str] = set()
+    aliases: list[str] = []
+    for raw in old_names:
+        cand = str(raw or '').strip()
+        if not cand or _fold(cand) == _fold(new_name):
+            continue
+        k = _fold(cand)
+        if k not in seen:
+            seen.add(k)
+            aliases.append(cand)
+    if not aliases:
+        return 0
+
+    parts = [p for p in str(rel_folder or '').replace('\\', '/').split('/') if p]
+    prefix = '/'.join([root_label, *parts]) if root_label else '/'.join(parts)
+    new_path = f'{prefix}/{new_name}' if prefix else new_name
+
+    history = NameHistory(db_name)
+    recorded = 0
+    try:
+        for old_name in aliases:
+            digest = hashlib.sha1(old_name.encode('utf-8')).hexdigest()[:12]
+            event_id = f'insync_suffix_repair:{file_id}:{digest}'
+            old_path = f'{prefix}/{old_name}' if prefix else old_name
+            before = {
+                'id': file_id,
+                'driveId': drive_id or '',
+                'name': old_name,
+                'parents': [parent_id] if parent_id else [],
+                'md5Checksum': md5_hex or '',
+                'size': str(size) if size is not None else '',
+            }
+            history.record(event_id, before, new_name, old_path=old_path, new_path=new_path)
+            recorded += 1
+    finally:
+        history.close()
+    return recorded
+
+
+def discover_xray_variant_candidates(
+    items: list[InsyncSuffixItem],
+    report_paths: list[str | Path] | tuple[str | Path, ...],
+    *,
+    cloud_names_by_folder: dict[tuple[str, ...], set[str]] | None = None,
+) -> int:
+    """Identifica candidatas a variantes '(n)' em outros PCs reutilizando o validador único load_xray_report.
+
+    NÃO preenche extra_old_names nem grava no history.db automaticamente: preenche apenas
+    candidate_other_pc_names após validação completa do relatório (incluindo dir duplicado,
+    file_count, total_folders e incomplete: true), mesmo tamanho, ausência do nome-base na
+    pasta do outro PC, ausência de ambiguidade e ausência de erro de leitura.
+    """
+    if not items or not report_paths:
+        return 0
+
+    def _under_err(parts: tuple[str, ...], prefixes: set[tuple[str, ...]]) -> bool:
+        return any(len(parts) >= len(pref) and parts[:len(pref)] == pref for pref in prefixes)
+
+    candidates_by_key: dict[tuple[tuple[str, ...], str, int], list[str]] = defaultdict(list)
+    seen_per_key: dict[tuple[tuple[str, ...], str, int], set[str]] = defaultdict(set)
+
+    for rp in report_paths:
+        rep = load_xray_report(Path(rp))
+        root_p = rep.get('root_path', '')
+        err_prefixes = {_xray_norm_rel(e.get('path', ''), root_path=root_p) for e in rep.get('errors') or ()}
+        for inc_dir in rep.get('incomplete_dirs') or ():
+            err_prefixes.add(_xray_norm_rel(inc_dir, root_path=root_p))
+
+        per_report_matches: dict[tuple[tuple[str, ...], str], list[tuple[str, int]]] = defaultdict(list)
+        ambiguous_keys: set[tuple[tuple[str, ...], str]] = set()
+        names_in_folder: dict[tuple[str, ...], set[str]] = defaultdict(set)
+        seen_local_keys: set[tuple[tuple[str, ...], str]] = set()
+
+        if rep['full_inventory']:
+            for f in rep['files']:
+                parts = _xray_norm_rel(f.get('rel_folder', ''))
+                fn = str(f.get('name', ''))
+                fn_f = _fold(fn)
+                if (parts, fn_f) in seen_local_keys:
+                    ambiguous_keys.add((parts, fn_f))
+                seen_local_keys.add((parts, fn_f))
+                names_in_folder[parts].add(fn_f)
+
+            for f in rep['files']:
+                parts = _xray_norm_rel(f.get('rel_folder', ''))
+                if _under_err(parts, err_prefixes):
+                    continue
+                fn = str(f.get('name', ''))
+                fn_f = _fold(fn)
+                if (parts, fn_f) in ambiguous_keys:
+                    continue
+                stripped = strip_single_trailing_copy_suffix(fn)
+                if stripped is None:
+                    continue
+                base_f = _fold(stripped[0])
+                if base_f in names_in_folder[parts]:
+                    continue
+                if cloud_names_by_folder is not None and fn_f in cloud_names_by_folder.get(parts, ()):
+                    continue
+                sz = int(f.get('size', -1))
+                if sz <= 0:
+                    continue
+                per_report_matches[(parts, base_f)].append((fn, sz))
+        else:
+            for e in rep['paren_files']:
+                parts = _xray_norm_rel(e.get('rel_folder', ''))
+                if _under_err(parts, err_prefixes) or bool(e.get('has_base_sibling')):
+                    continue
+                fn = str(e.get('name', ''))
+                fn_f = _fold(fn)
+                stripped = strip_single_trailing_copy_suffix(fn)
+                if stripped is None:
+                    continue
+                base_f = _fold(stripped[0])
+                if cloud_names_by_folder is not None and fn_f in cloud_names_by_folder.get(parts, ()):
+                    continue
+                sz = int(e.get('size', -1))
+                if sz <= 0:
+                    continue
+                per_report_matches[(parts, base_f)].append((fn, sz))
+
+        for (parts, base_f), matches in per_report_matches.items():
+            if len(matches) != 1:
+                continue
+            fn, sz = matches[0]
+            k = (parts, base_f, sz)
+            nf = _fold(fn)
+            if nf not in seen_per_key[k]:
+                seen_per_key[k].add(nf)
+                candidates_by_key[k].append(fn)
+
+    added_total = 0
+    for it in items:
+        if int(it.size or 0) <= 0:
+            continue
+        target_base = it.drive_name or it.base_name
+        key = (_xray_norm_rel(it.rel_folder), _fold(target_base), int(it.size))
+        observed = candidates_by_key.get(key)
+        if not observed:
+            continue
+        existing = (
+            {_fold(it.local_name), _fold(target_base)}
+            | {_fold(n) for n in it.extra_old_names}
+            | {_fold(n) for n in it.candidate_other_pc_names}
+        )
+        for variant in observed:
+            vf = _fold(variant)
+            if vf not in existing:
+                it.candidate_other_pc_names.append(variant)
+                existing.add(vf)
+                added_total += 1
+    return added_total
+
+
+def confirm_other_pc_variants(
+    item: InsyncSuffixItem,
+    verified_names: list[str] | tuple[str, ...],
+    *,
+    db_name: str = '',
+) -> int:
+    """Promove nomes de outros PCs para extra_old_names SOMENTE após verificação (MD5 ou etapa temporária)."""
+    target_base = item.drive_name or item.base_name
+    existing = {_fold(item.local_name), _fold(target_base)} | {_fold(n) for n in item.extra_old_names}
+    promoted: list[str] = []
+    for raw in verified_names:
+        cand = str(raw or '').strip()
+        if not cand or _fold(cand) in existing:
+            continue
+        item.extra_old_names.append(cand)
+        existing.add(_fold(cand))
+        promoted.append(cand)
+    if promoted and db_name and item.drive_id:
+        PendingTempJournal(db_name).add_verified_old_names(item.drive_id, promoted)
+    return len(promoted)
 
 
 def _folder_has_name(folder_path: str, target_name: str) -> bool:
@@ -554,12 +939,15 @@ def execute_insync_suffix_repair(
     batch_size: int = 10,
     cancel_check=None,
     progress_cb=None,
+    pause_before_step2_cb=None,
     create_backup: bool = True,
 ) -> dict:
     """Executa a ressincronização em 2 etapas (orig -> temp -> orig) por mini-lotes com rollback."""
     journal = PendingTempJournal(db_name)
+    # Falha imediatamente antes de qualquer backup/escrita caso o diário esteja ilegível ou corrompido
+    journal.load()
     if create_backup and db_name and os.path.exists(db_name):
-        local_backup(db_name, 'insync_suffix_repair')
+        local_backup(db_name)
 
     stats = {
         'total_selected': len(items),
@@ -567,6 +955,7 @@ def execute_insync_suffix_repair(
         'rolled_back': 0,
         'failed': 0,
         'skipped': 0,
+        'paused': False,
         'cancelled': False,
         'errors': [],
     }
@@ -650,16 +1039,37 @@ def execute_insync_suffix_repair(
                 pass
             it.temp_name = make_safe_temp_name(it.drive_name, existing_folded)
 
-            # Etapa 1: renomear no Drive -> temp_name
-            journal.add(it.drive_id, it.drive_name, it.temp_name, it.folder_path)
+            # Etapa 1: renomear no Drive -> temp_name (com ETag/If-Match do objeto recém-lido)
+            if (live.get('parents') or []) != [it.drive_parent_id]:
+                it.status = 'failed'
+                it.reason = 'Arquivo mudou de pasta no Drive desde a análise.'
+                stats['skipped'] += 1
+                done_so_far += 1
+                continue
+            journal.add(
+                it.drive_id,
+                it.drive_name,
+                it.temp_name,
+                it.folder_path,
+                parent_id=it.drive_parent_id,
+                stage='temp_rename',
+                old_names=[it.local_name, *list(it.extra_old_names or ())],
+                old_local_path=it.local_path,
+                rel_folder=it.rel_folder,
+                shared_drive_id=drive_id,
+                drive_web_link=it.drive_web_link,
+                remote_md5=it.remote_md5,
+                size=it.size,
+            )
             try:
-                rename_item_fn(it.drive_id, it.temp_name)
+                rename_item_fn(live, it.temp_name)
             except DedupCancelled:
                 journal.remove(it.drive_id)
                 stats['cancelled'] = True
                 break
             except Exception as exc:
-                journal.remove(it.drive_id)
+                if _is_explicit_http_rejection(exc):
+                    journal.remove(it.drive_id)
                 it.status = 'failed'
                 it.reason = f'Falha ao renomear para temporário no Drive: {exc}'
                 stats['failed'] += 1
@@ -703,7 +1113,28 @@ def execute_insync_suffix_repair(
         # Reverter imediatamente no Drive qualquer item que não concluiu a Etapa 1!
         for it in pending_step1:
             try:
-                rename_item_fn(it.drive_id, it.drive_name)
+                live_rb = get_item_fn(it.drive_id)
+                if not live_rb or live_rb.get('trashed'):
+                    raise RuntimeError('Arquivo não localizado ou movido à Lixeira antes do rollback.')
+                if _fold(live_rb.get('name', '')) == _fold(it.drive_name):
+                    _assert_safe_restore_target(
+                        live_rb,
+                        it.drive_name,
+                        list_children_fn,
+                        expected_parent_id=it.drive_parent_id,
+                    )
+                elif _fold(live_rb.get('name', '')) == _fold(it.temp_name):
+                    _assert_safe_restore_target(
+                        live_rb,
+                        it.drive_name,
+                        list_children_fn,
+                        expected_parent_id=it.drive_parent_id,
+                    )
+                    rename_item_fn(live_rb, it.drive_name)
+                else:
+                    raise RuntimeError(
+                        f'Nome no Drive mudou inesperadamente para "{live_rb.get("name")}" antes do rollback.'
+                    )
                 journal.remove(it.drive_id)
                 it.status = 'rolled_back'
                 it.reason = (
@@ -719,13 +1150,51 @@ def execute_insync_suffix_repair(
                 stats['errors'].append(f'{it.local_name}: {it.reason}')
             done_so_far += 1
 
-        # 3) Etapa 2: renomear de volta no Drive -> drive_name original
+        # Pausa explícita opcional após a Etapa 1 (para conferência humana em múltiplos PCs)
+        if synced_step1 and pause_before_step2_cb is not None and not stats['cancelled']:
+            proceed = bool(pause_before_step2_cb(list(synced_step1)))
+            if not proceed:
+                for it in synced_step1:
+                    it.status = 'paused_temp'
+                    it.reason = f'Pausado na Etapa 1 em "{it.temp_name}" aguardando confirmação antes da Etapa 2.'
+                stats['paused'] = True
+                break
+
+        # 3) Etapa 2: renomear de volta no Drive -> drive_name original (ETag fresco + checagem de colisão)
         # (Mesmo se cancelado durante Espera 1, todos os que JÁ sincronizaram como temp precisam voltar ao nome original!)
         step2_active: list[InsyncSuffixItem] = []
         for it in synced_step1:
             try:
-                rename_item_fn(it.drive_id, it.drive_name)
-                journal.remove(it.drive_id)
+                live_step2 = get_item_fn(it.drive_id)
+                if not live_step2 or live_step2.get('trashed'):
+                    raise RuntimeError('Arquivo não localizado ou movido à Lixeira antes da Etapa 2.')
+                if (live_step2.get('md5Checksum') or '').lower() != it.remote_md5:
+                    raise RuntimeError('Conteúdo (MD5) no Drive mudou antes da Etapa 2.')
+                if _folder_has_name(it.folder_path, it.drive_name):
+                    raise RuntimeError(
+                        f'Outro arquivo passou a ocupar "{it.drive_name}" na pasta local antes da Etapa 2.'
+                    )
+                if _fold(live_step2.get('name', '')) == _fold(it.drive_name):
+                    _assert_safe_restore_target(
+                        live_step2,
+                        it.drive_name,
+                        list_children_fn,
+                        expected_parent_id=it.drive_parent_id,
+                    )
+                elif _fold(live_step2.get('name', '')) == _fold(it.temp_name):
+                    _assert_safe_restore_target(
+                        live_step2,
+                        it.drive_name,
+                        list_children_fn,
+                        expected_parent_id=it.drive_parent_id,
+                    )
+                    rename_item_fn(live_step2, it.drive_name)
+                else:
+                    raise RuntimeError(
+                        f'Nome no Drive mudou inesperadamente para "{live_step2.get("name")}" antes da Etapa 2.'
+                    )
+                # Mantém pendência recuperável (stage='pending_finalize') até confirmar catálogo + histórico!
+                journal.mark_pending_finalize(it.drive_id)
                 step2_active.append(it)
             except Exception as exc:
                 it.status = 'failed'
@@ -768,35 +1237,60 @@ def execute_insync_suffix_repair(
             final_md5, final_size, err = compute_local_md5(final_path)
             if err or final_md5 != it.remote_md5:
                 it.status = 'failed'
-                it.reason = f'Nome final sincronizado, mas conferência MD5 falhou: {err or "MD5 divergente"}.'
+                it.reason = (
+                    f'Nome final sincronizado, mas conferência MD5 falhou: {err or "MD5 divergente"} '
+                    '(pendência preservada no diário).'
+                )
                 stats['failed'] += 1
                 stats['errors'].append(f'{it.local_name}: {it.reason}')
             else:
+                final_name = os.path.basename(final_path)
+                effective_link = it.drive_web_link or (
+                    f'https://drive.google.com/file/d/{it.drive_id}/view?usp=drivesdk' if it.drive_id else ''
+                )
                 try:
                     _update_local_db_path_and_link(
                         db_name,
                         old_local_path=it.local_path,
                         new_local_path=final_path,
-                        new_name=os.path.basename(final_path),
+                        new_name=final_name,
                         drive_id=it.drive_id,
-                        drive_link=it.drive_web_link,
+                        drive_link=effective_link,
                         size=final_size,
                         md5_hex=final_md5,
                     )
+                    record_suffix_repair_history(
+                        db_name,
+                        drive_id=drive_id,
+                        file_id=it.drive_id,
+                        old_names=[it.local_name, *list(it.extra_old_names or ())],
+                        new_name=final_name,
+                        rel_folder=it.rel_folder,
+                        parent_id=it.drive_parent_id,
+                        md5_hex=final_md5,
+                        size=final_size,
+                    )
                 except Exception as exc:
-                    it.status = 'completed'
-                    it.reason = f'Sincronizado no HD com sucesso (reavalie o índice local: {exc}).'
+                    # Nunca desfaz a renomeação bem-sucedida, mas mantém pendência recuperável e NÃO marca completed!
+                    it.status = 'failed'
+                    it.reason = (
+                        f'Renomeação concluída no Drive e HD, mas falhou ao gravar catálogo/histórico '
+                        f'(pendência preservada no diário para recuperação): {exc}'
+                    )
+                    stats['failed'] += 1
+                    stats['errors'].append(f'{it.local_name}: {it.reason}')
                 else:
+                    journal.remove(it.drive_id)
                     it.status = 'completed'
-                    it.reason = 'Corrigido com sucesso no Drive, InSync e índice local.'
-                stats['completed'] += 1
+                    it.reason = 'Corrigido com sucesso no Drive, InSync, índice local e histórico de nomes.'
+                    stats['completed'] += 1
             done_so_far += 1
 
         for it in pending_step2:
             it.status = 'failed'
             it.reason = (
                 f'Nome original já foi restaurado no Drive, mas o InSync ainda não renomeou "{it.temp_name}" '
-                f'em {int(wait_timeout_sec)}s. Aguarde o InSync concluir e reindexe.'
+                f'em {int(wait_timeout_sec)}s (pendência preservada no diário para finalizar catálogo/histórico).'
             )
             stats['failed'] += 1
             stats['errors'].append(f'{it.local_name}: {it.reason}')
@@ -810,13 +1304,70 @@ def execute_insync_suffix_repair(
     return stats
 
 
+def _finalize_pending_entry(db_name: str, fid: str, info: dict, live: dict) -> None:
+    """Conclui a atualização de catálogo e histórico de nomes para uma pendência cujo Drive já está no nome final."""
+    folder_path = info.get('folder_path', '')
+    orig_name = info.get('orig_name', '')
+    old_local_path = info.get('old_local_path', '')
+    old_names = list(info.get('old_names') or ())
+    remote_md5 = (info.get('remote_md5') or live.get('md5Checksum') or '').lower()
+    shared_drive_id = info.get('shared_drive_id') or live.get('driveId') or ''
+    rel_folder = info.get('rel_folder', '')
+    parent_id = info.get('parent_id', '')
+    effective_link = (
+        info.get('drive_web_link')
+        or live.get('webViewLink')
+        or live.get('webContentLink')
+        or f'https://drive.google.com/file/d/{fid}/view?usp=drivesdk'
+    )
+
+    if not folder_path or not _folder_has_name(folder_path, orig_name):
+        raise RuntimeError(
+            f'Arquivo "{orig_name}" ainda não sincronizou localmente em "{folder_path}"; '
+            'aguarde o cliente sincronizar e execute a recuperação novamente para gravar catálogo e histórico.'
+        )
+
+    final_path = _find_exact_name_in_folder(folder_path, orig_name) or os.path.join(folder_path, orig_name)
+    final_md5, final_size, err = compute_local_md5(final_path)
+    if err:
+        raise RuntimeError(f'Erro ao calcular MD5 local durante recuperação: {err}')
+    if remote_md5 and final_md5 != remote_md5:
+        raise RuntimeError('MD5 local diverge do esperado na recuperação; pendência preservada.')
+
+    final_name = os.path.basename(final_path)
+    if old_local_path:
+        _update_local_db_path_and_link(
+            db_name,
+            old_local_path=old_local_path,
+            new_local_path=final_path,
+            new_name=final_name,
+            drive_id=fid,
+            drive_link=effective_link,
+            size=final_size,
+            md5_hex=final_md5,
+        )
+    if old_names:
+        record_suffix_repair_history(
+            db_name,
+            drive_id=shared_drive_id,
+            file_id=fid,
+            old_names=old_names,
+            new_name=final_name,
+            rel_folder=rel_folder,
+            parent_id=parent_id,
+            md5_hex=final_md5,
+            size=final_size,
+        )
+
+
 def restore_pending_temp_names(
     db_name: str,
     *,
     get_item_fn,
     rename_item_fn,
+    list_children_fn=None,
 ) -> dict:
-    """Restaura nomes originais no Drive caso uma execução anterior tenha sido interrompida no meio."""
+    """Restaura nomes originais no Drive e/ou finaliza catálogo e histórico de execuções interrompidas."""
     journal = PendingTempJournal(db_name)
     pending = journal.load()
     restored = 0
@@ -824,17 +1375,62 @@ def restore_pending_temp_names(
     for fid, info in list(pending.items()):
         orig_name = info.get('orig_name', '')
         temp_name = info.get('temp_name', '')
+        expected_parent_id = info.get('parent_id', '')
+        stage = info.get('stage') or 'temp_rename'
+        has_history_meta = bool(info.get('old_names'))
+        old_local_path = info.get('old_local_path', '')
         try:
             live = get_item_fn(fid)
             if not live or live.get('trashed'):
-                journal.remove(fid)
+                reason = (
+                    f'Arquivo ausente ou na Lixeira do Drive durante recuperação (stage={stage}); '
+                    'entrada mantida bloqueada no diário para revisão manual sem descartar histórico.'
+                )
+                journal.mark_blocked(fid, reason)
+                errors.append(f'{fid}: {reason}')
                 continue
-            if _fold(live.get('name', '')) == _fold(orig_name):
+
+            if stage == 'pending_finalize':
+                if _fold(live.get('name', '')) != _fold(orig_name):
+                    raise RuntimeError(
+                        f'Nome atual no Drive ({live.get("name")}) diverge do nome final esperado ({orig_name}).'
+                    )
+                _assert_safe_restore_target(
+                    live,
+                    orig_name,
+                    list_children_fn,
+                    expected_parent_id=expected_parent_id,
+                )
+                _finalize_pending_entry(db_name, fid, info, live)
                 journal.remove(fid)
                 restored += 1
                 continue
+
+            if _fold(live.get('name', '')) == _fold(orig_name):
+                _assert_safe_restore_target(
+                    live,
+                    orig_name,
+                    list_children_fn,
+                    expected_parent_id=expected_parent_id,
+                )
+                if has_history_meta and (not old_local_path or not os.path.exists(old_local_path)):
+                    journal.mark_pending_finalize(fid)
+                    _finalize_pending_entry(db_name, fid, info, live)
+                journal.remove(fid)
+                restored += 1
+                continue
+
             if _fold(live.get('name', '')) == _fold(temp_name):
-                rename_item_fn(fid, orig_name)
+                _assert_safe_restore_target(
+                    live,
+                    orig_name,
+                    list_children_fn,
+                    expected_parent_id=expected_parent_id,
+                )
+                rename_item_fn(live, orig_name)
+                if has_history_meta and (not old_local_path or not os.path.exists(old_local_path)):
+                    journal.mark_pending_finalize(fid)
+                    _finalize_pending_entry(db_name, fid, info, live)
                 journal.remove(fid)
                 restored += 1
             else:
@@ -901,13 +1497,7 @@ class InsyncSuffixRepairWorker(QObject):
             )
 
             def get_item(fid: str) -> dict:
-                return execute_drive_read(
-                    lambda: svc.files().get(
-                        fileId=fid, supportsAllDrives=True, fields=INSYNC_SCAN_FIELDS,
-                    ),
-                    cancelled=self._is_cancelled,
-                    cancel_error=DedupCancelled,
-                )
+                return api.get(fid)
 
             def list_children(pid: str) -> list[dict]:
                 return list(api.listing(
@@ -916,13 +1506,9 @@ class InsyncSuffixRepairWorker(QObject):
                     fields=INSYNC_SCAN_FIELDS,
                 ))
 
-            def rename_item(fid: str, new_name: str) -> dict:
-                return svc.files().update(
-                    fileId=fid,
-                    body={'name': new_name},
-                    supportsAllDrives=True,
-                    fields='id,name,parents,md5Checksum,size',
-                ).execute()
+            def rename_item(item_or_fid, new_name: str) -> dict:
+                target = item_or_fid if isinstance(item_or_fid, dict) else api.get(str(item_or_fid))
+                return api.update(target, body={'name': new_name})
 
             if self.mode == 'scan':
                 if not roots:
@@ -950,6 +1536,7 @@ class InsyncSuffixRepairWorker(QObject):
                     self.db_name,
                     get_item_fn=get_item,
                     rename_item_fn=rename_item,
+                    list_children_fn=list_children,
                 )
                 self.progress.emit(100, 'Restauração concluída.')
                 self.finished.emit({'mode': 'restore', **res})

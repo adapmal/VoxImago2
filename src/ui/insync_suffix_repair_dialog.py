@@ -128,14 +128,21 @@ class InsyncSuffixRepairDialog(QDialog):
     def _main_window(self):
         return self.parent().window() if self.parent() else None
 
+    def _pending_temp_state(self) -> tuple[int, str]:
+        try:
+            return len(PendingTempJournal(self.db_name).load()), ''
+        except Exception as exc:
+            return 0, str(exc)
+
     def _pending_temp_count(self) -> int:
-        return len(PendingTempJournal(self.db_name).load())
+        cnt, _err = self._pending_temp_state()
+        return cnt
 
     def _refresh_buttons(self):
-        pending_temp = self._pending_temp_count()
-        self.restore_btn.setVisible(pending_temp > 0)
+        pending_temp, journal_err = self._pending_temp_state()
+        self.restore_btn.setVisible(pending_temp > 0 and not journal_err)
         self.restore_btn.setText(f'Restaurar temporários pendentes ({pending_temp})')
-        self.restore_btn.setEnabled((not self.busy) and pending_temp > 0 and bool(self.service))
+        self.restore_btn.setEnabled((not self.busy) and pending_temp > 0 and bool(self.service) and not journal_err)
 
         can_edit = not ConfigManager().is_read_only()
         has_eligible = any(it.status == 'eligible' for it in self.items)
@@ -146,8 +153,12 @@ class InsyncSuffixRepairDialog(QDialog):
         self.select_none_btn.setEnabled((not self.busy) and bool(self.selected))
         self.mark_sel_btn.setEnabled((not self.busy) and has_eligible)
         self.unmark_sel_btn.setEnabled((not self.busy) and has_eligible)
-        self.execute_btn.setEnabled((not self.busy) and can_edit and bool(self.selected) and bool(self.service))
+        self.execute_btn.setEnabled(
+            (not self.busy) and can_edit and bool(self.selected) and bool(self.service) and not journal_err
+        )
         self.close_btn.setEnabled(not self.busy)
+        if journal_err:
+            self.status_label.setText(f'Bloqueado — {journal_err}')
 
         eligible_cnt = sum(1 for it in self.items if it.status == 'eligible')
         disambig_cnt = sum(1 for it in self.items if it.status == 'needs_disambiguation')

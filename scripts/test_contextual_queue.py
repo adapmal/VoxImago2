@@ -567,7 +567,7 @@ class ContextTests(unittest.TestCase):
                 dialog.deleteLater()
                 app.processEvents()
 
-    def test_drag_exports_only_queue_payload_not_local_file_urls(self):
+    def test_drag_exports_local_file_urls_with_copy_action_only_and_queue_payload(self):
         from PyQt6.QtCore import Qt
         from PyQt6.QtGui import QStandardItemModel, QStandardItem
         from PyQt6.QtWidgets import QApplication
@@ -576,17 +576,61 @@ class ContextTests(unittest.TestCase):
         app = QApplication.instance() or QApplication([])
         view = FileListView()
         model = QStandardItemModel(view)
-        item = QStandardItem('foto.jpg')
-        item.setData(dict(id=norm(self.photo), path=self.photo, source='local'), Qt.ItemDataRole.UserRole)
-        model.appendRow(item)
+        local_item = QStandardItem('foto.jpg')
+        local_item.setData(dict(id=norm(self.photo), path=self.photo, source='local'), Qt.ItemDataRole.UserRole)
+        model.appendRow(local_item)
+        staged_preview = QStandardItem('movida.jpg')
+        staged_preview.setData(
+            dict(
+                id=norm(self.photo),
+                path=os.path.join(str(self.destination), 'foto.jpg'),
+                physical_path=self.photo,
+                source='local',
+            ),
+            Qt.ItemDataRole.UserRole,
+        )
+        model.appendRow(staged_preview)
+        drive_only = QStandardItem('nuvem.jpg')
+        drive_only.setData(
+            dict(id='drive-id-1', name='nuvem.jpg', webViewLink='https://drive.google.com/file/d/drive-id-1/view', source='drive'),
+            Qt.ItemDataRole.UserRole,
+        )
+        model.appendRow(drive_only)
         view.setModel(model)
+
+        # 1) Item local: URLs presentes, payload interno presente, estritamente CopyAction, sem abrir/ler a mídia
         view.setCurrentIndex(model.index(0, 0))
         with patch('src.ui.staging_queue.StagingQueue', return_value=SimpleNamespace(items=[])), \
+             patch('builtins.open', side_effect=AssertionError('startDrag não deve ler/abrir a mídia')), \
              patch('src.ui.list_view.QDrag') as drag:
             view.startDrag(Qt.DropAction.MoveAction)
             mime = drag.return_value.setMimeData.call_args.args[0]
+            self.assertTrue(mime.hasUrls())
+            self.assertEqual([norm(u.toLocalFile()) for u in mime.urls()], [norm(self.photo)])
+            self.assertTrue(mime.hasFormat('application/x-voximago-file-items'))
+            drag.return_value.exec.assert_called_once_with(Qt.DropAction.CopyAction, Qt.DropAction.CopyAction)
+
+        # 2) Prévia virtual de movimento: exporta physical_path (caminho físico atual), sem duplicar URLs nem ler disco
+        view.setCurrentIndex(model.index(1, 0))
+        with patch('src.ui.staging_queue.StagingQueue', return_value=SimpleNamespace(items=[])), \
+             patch('builtins.open', side_effect=AssertionError('startDrag não deve ler/abrir a mídia')), \
+             patch('src.ui.list_view.QDrag') as drag:
+            view.startDrag(Qt.DropAction.MoveAction | Qt.DropAction.CopyAction)
+            mime = drag.return_value.setMimeData.call_args.args[0]
+            self.assertTrue(mime.hasUrls())
+            self.assertEqual([norm(u.toLocalFile()) for u in mime.urls()], [norm(self.photo)])
+            drag.return_value.exec.assert_called_once_with(Qt.DropAction.CopyAction, Qt.DropAction.CopyAction)
+
+        # 3) Item somente Drive: mantém payload interno, não inventa URL local, mantém CopyAction
+        view.setCurrentIndex(model.index(2, 0))
+        with patch('src.ui.staging_queue.StagingQueue', return_value=SimpleNamespace(items=[])), \
+             patch('src.ui.list_view.QDrag') as drag:
+            view.startDrag(Qt.DropAction.CopyAction)
+            mime = drag.return_value.setMimeData.call_args.args[0]
             self.assertFalse(mime.hasUrls())
             self.assertTrue(mime.hasFormat('application/x-voximago-file-items'))
+            drag.return_value.exec.assert_called_once_with(Qt.DropAction.CopyAction, Qt.DropAction.CopyAction)
+
         view.deleteLater()
         app.processEvents()
 

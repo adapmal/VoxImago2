@@ -46,6 +46,66 @@ class NameHistory:
                       size=before.get('size', ''), confirmed_at=time.time())
         self.insert(record)
 
+    def record_dedup(
+        self,
+        event_id,
+        removed,
+        survivor,
+        *,
+        old_path='',
+        new_path='',
+        destination_drive='',
+        destination_parent='',
+        destination_name='',
+        removed_description_before='',
+        survivor_description_before='',
+        survivor_description_after='',
+        byte_equal_local=None,
+        operation='dedup_quarantine',
+        extra_aliases=(),
+    ):
+        """Registra deduplicação vinculando ID/nome retirado -> ID sobrevivente na busca histórica."""
+        aliases_clean = [a.strip() for a in (extra_aliases or ()) if isinstance(a, str) and a.strip()]
+        record = dict(
+            event_id=event_id,
+            operation=operation,
+            file_id=survivor['id'],
+            drive_id=survivor.get('driveId', '') or removed.get('driveId', ''),
+            old_name=removed['name'],
+            new_name=survivor['name'],
+            old_path=old_path,
+            new_path=new_path,
+            parent_ids=removed.get('parents', []),
+            survivor_file_id=survivor['id'],
+            survivor_parent_ids=survivor.get('parents', []),
+            removed_file_id=removed['id'],
+            removed_drive_id=removed.get('driveId', ''),
+            removed_parent_ids=removed.get('parents', []),
+            destination_drive=destination_drive,
+            destination_parent=destination_parent,
+            destination_name=destination_name,
+            removed_description_before=removed_description_before,
+            survivor_description_before=survivor_description_before,
+            survivor_description_after=survivor_description_after,
+            md5=removed.get('md5Checksum', '') or survivor.get('md5Checksum', ''),
+            size=str(removed.get('size', '') or survivor.get('size', '')),
+            byte_equal_local=byte_equal_local,
+            extra_aliases=aliases_clean,
+            confirmed_at=time.time(),
+        )
+        self.insert(record)
+
+    def find_by_removed_id(self, removed_file_id):
+        """Retorna registros de deduplicação cujo removed_file_id corresponde ao ID informado."""
+        if not isinstance(removed_file_id, str) or not removed_file_id:
+            return []
+        found = []
+        for (payload,) in self.conn.execute('SELECT payload FROM records'):
+            rec = json.loads(payload)
+            if rec.get('removed_file_id') == removed_file_id:
+                found.append(rec)
+        return found
+
     def insert(self, record):
         with self.conn:
             self._insert(record)
@@ -57,15 +117,29 @@ class NameHistory:
         if (not re.fullmatch(r'[A-Za-z0-9_-]{1,200}', record['file_id'])
                 or any(len(record[k]) > 32768 for k in required)):
             raise ValueError('ID ou tamanho de campo inválido no histórico.')
+        for opt_id in ('removed_file_id', 'survivor_file_id'):
+            val = record.get(opt_id)
+            if val is not None and (not isinstance(val, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,200}', val)):
+                raise ValueError(f'Campo {opt_id} inválido no histórico.')
+        extra_aliases = record.get('extra_aliases')
+        if extra_aliases is not None:
+            if not isinstance(extra_aliases, list) or any(
+                not isinstance(a, str) or len(a) > 32768 for a in extra_aliases
+            ):
+                raise ValueError('Campo extra_aliases inválido no histórico.')
         existing = self.conn.execute('SELECT payload FROM records WHERE event_id=?', (record['event_id'],)).fetchone()
         if existing:
             # Importar outra cópia não substitui o histórico local.
             old = json.loads(existing[0])
-            if any(old.get(k) != record.get(k) for k in required):
+            check_keys = required + ('operation', 'removed_file_id', 'survivor_file_id')
+            if any(old.get(k) != record.get(k) for k in check_keys):
                 raise ValueError('Históricos conflitantes para a mesma operação.')
             return
         self.conn.execute('INSERT INTO records VALUES (?,?)', (record['event_id'], json.dumps(record, ensure_ascii=False)))
-        text = normalized(' '.join(record[k] for k in ('old_name', 'old_path', 'new_name', 'new_path')))
+        alias_parts = [record[k] for k in ('old_name', 'old_path', 'new_name', 'new_path')]
+        if extra_aliases:
+            alias_parts.extend(extra_aliases)
+        text = normalized(' '.join(alias_parts))
         self.conn.execute('INSERT INTO aliases VALUES (?,?)', (record['event_id'], text))
 
     def export(self, path):
