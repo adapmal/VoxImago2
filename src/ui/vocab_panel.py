@@ -5,7 +5,9 @@ Exibe chips/pills organizados em 13 colunas verticais lado a lado, com cabeçalh
 
 import os
 import csv
+import io
 import logging
+import tempfile
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit,
     QPushButton, QScrollArea, QFrame, QSizePolicy, QTableWidget, QTableWidgetItem, QMessageBox, QDialog
@@ -13,7 +15,99 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtCore import pyqtSignal, Qt
 from src.utils.config_manager import ConfigManager
 
-VOCAB_CACHE_FILE = os.path.join('config', 'vocab_cache.csv')
+# Cache local editável/sincronizado (fora do Git) vs base somente leitura (versionada no Git)
+VOCAB_CACHE_FILE = os.path.join('data', 'vocab_cache.csv')
+VOCAB_LEGACY_CACHE_FILE = os.path.join('config', 'vocab_cache.csv')
+VOCAB_DEFAULT_FILE = os.path.join('config', 'vocab_default.csv')
+
+
+def parse_vocab_csv_text(text: str) -> tuple[dict[str, list[str]], set[str]]:
+    """Analisa o texto CSV do vocabulário controlado e rejeita respostas inválidas/HTML."""
+    if not text or not text.strip():
+        raise ValueError("CSV de vocabulário vazio.")
+    head = text.lstrip()[:256].lower()
+    if head.startswith(('<!doctype html', '<html', '<?xml')) or '<html' in head:
+        raise ValueError("Resposta HTML/XML recebida no lugar do CSV de vocabulário.")
+
+    reader = csv.reader(io.StringIO(text))
+    header = None
+    for row in reader:
+        if any(cell.strip() for cell in row):
+            header = row
+            break
+    if not header:
+        raise ValueError("Cabeçalho ausente no CSV de vocabulário.")
+
+    clean_headers = [h.strip() for h in header if h.strip()]
+    if not clean_headers:
+        raise ValueError("Nenhuma categoria válida encontrada no cabeçalho do CSV.")
+
+    categories: dict[str, list[str]] = {h: [] for h in clean_headers}
+    all_tags: set[str] = set()
+    for row in reader:
+        for idx, val in enumerate(row):
+            if idx < len(header):
+                col_name = header[idx].strip()
+                clean_val = val.strip()
+                if col_name and clean_val and not clean_val.startswith('-'):
+                    if clean_val not in categories[col_name]:
+                        categories[col_name].append(clean_val)
+                        all_tags.add(clean_val)
+    if not all_tags:
+        raise ValueError("Nenhuma tag válida encontrada no CSV de vocabulário.")
+    return categories, all_tags
+
+
+def validate_vocab_csv_bytes(data: bytes) -> tuple[dict[str, list[str]], set[str]]:
+    if not data:
+        raise ValueError("Conteúdo CSV vazio.")
+    text = data.decode('utf-8-sig', errors='replace')
+    return parse_vocab_csv_text(text)
+
+
+def _atomic_write_bytes(path: str, data: bytes) -> None:
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix='.vocab_', suffix='.tmp', dir=parent)
+    try:
+        with os.fdopen(fd, 'wb') as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def migrate_legacy_vocab_cache(
+    cache_file: str | None = None,
+    legacy_file: str | None = None,
+) -> bool:
+    """
+    Migra `config/vocab_cache.csv` para `data/vocab_cache.csv` sem nunca sobrescrever
+    um cache novo já existente.
+    """
+    dst = cache_file or VOCAB_CACHE_FILE
+    src = legacy_file or VOCAB_LEGACY_CACHE_FILE
+    if os.path.isfile(dst) and os.path.getsize(dst) > 0:
+        return False
+    if not os.path.isfile(src) or os.path.getsize(src) == 0:
+        return False
+    try:
+        with open(src, 'rb') as f:
+            data = f.read()
+        validate_vocab_csv_bytes(data)
+        _atomic_write_bytes(dst, data)
+        logging.info("Vocabulário local migrado de '%s' para '%s'.", src, dst)
+        return True
+    except Exception as exc:
+        logging.warning("Falha ao migrar vocabulário legado '%s': %s", src, exc)
+        return False
 
 
 class VocabManager:
@@ -32,38 +126,27 @@ class VocabManager:
         pass
 
     def load_vocabulary(self):
-        if os.path.exists(VOCAB_CACHE_FILE):
+        migrate_legacy_vocab_cache()
+        candidates = (VOCAB_CACHE_FILE, VOCAB_LEGACY_CACHE_FILE, VOCAB_DEFAULT_FILE)
+        for path in candidates:
+            if not path or not os.path.isfile(path):
+                continue
             try:
-                with open(VOCAB_CACHE_FILE, 'r', encoding='utf-8-sig', errors='ignore') as f:
-                    reader = csv.reader(f)
-                    header = None
-                    for row in reader:
-                        # Pula linhas completamente vazias
-                        if any(cell.strip() for cell in row):
-                            header = row
-                            break
-                    
-                    if header:
-                        clean_headers = [h.strip() for h in header if h.strip()]
-                        self.categories = {h: [] for h in clean_headers}
-
-                        for row in reader:
-                            for idx, val in enumerate(row):
-                                if idx < len(header):
-                                    col_name = header[idx].strip()
-                                    clean_val = val.strip()
-                                    if col_name and clean_val and not clean_val.startswith('-'):
-                                        if clean_val not in self.categories[col_name]:
-                                            self.categories[col_name].append(clean_val)
-                                            self.all_tags.add(clean_val)
+                with open(path, 'rb') as f:
+                    raw = f.read()
+                categories, all_tags = validate_vocab_csv_bytes(raw)
+                self.categories = categories
+                self.all_tags = all_tags
+                return True
             except Exception as e:
-                logging.error(f"Erro ao ler CSV de vocabulário controlado: {e}")
-
+                logging.error(f"Erro ao ler CSV de vocabulário controlado ({path}): {e}")
+        return False
 
     def sync_from_sheets(self):
         url = self.config_mgr.get('sheets_vocab_url')
-        if not url: return False
-        
+        if not url:
+            return False
+
         import re
         match = re.search(r'/d/([a-zA-Z0-9-_]+)', url)
         if match:
@@ -71,17 +154,17 @@ class VocabManager:
             csv_url = f"https://docs.google.com/spreadsheets/d/{sheet_id}/export?format=csv"
         else:
             csv_url = url
-            
+
         try:
             import urllib.request
             req = urllib.request.Request(csv_url)
-            with urllib.request.urlopen(req) as response:
+            with urllib.request.urlopen(req, timeout=20) as response:
                 data = response.read()
-                with open(VOCAB_CACHE_FILE, 'wb') as f:
-                    f.write(data)
-            self.categories = {}
-            self.all_tags = set()
-            self.load_vocabulary()
+            # Validar antes de substituir a última cópia local válida
+            categories, all_tags = validate_vocab_csv_bytes(data)
+            _atomic_write_bytes(VOCAB_CACHE_FILE, data)
+            self.categories = categories
+            self.all_tags = all_tags
             return True
         except Exception as e:
             logging.error(f"Erro ao sync from sheets: {e}")
@@ -343,22 +426,26 @@ class VocabPanel(QWidget):
         categories = list(self.vocab_mgr.categories.keys())
         rows = self.table_widget.rowCount()
         
-        # Save to local CSV
-        import csv
-        with open(VOCAB_CACHE_FILE, 'w', newline='', encoding='utf-8-sig') as f:
-            writer = csv.writer(f)
-            writer.writerow(categories)
-            for row_idx in range(rows):
-                row_data = []
-                is_empty = True
-                for col_idx in range(len(categories)):
-                    item = self.table_widget.item(row_idx, col_idx)
-                    val = item.text().strip() if item else ""
-                    row_data.append(val)
-                    if val: is_empty = False
-                if not is_empty:
-                    writer.writerow(row_data)
-        
+        # Save atomically to local cache CSV (never writes to versioned vocab_default.csv)
+        buf = io.StringIO()
+        writer = csv.writer(buf, lineterminator='\r\n')
+        writer.writerow(categories)
+        for row_idx in range(rows):
+            row_data = []
+            is_empty = True
+            for col_idx in range(len(categories)):
+                item = self.table_widget.item(row_idx, col_idx)
+                val = item.text().strip() if item else ""
+                row_data.append(val)
+                if val:
+                    is_empty = False
+            if not is_empty:
+                writer.writerow(row_data)
+
+        encoded = buf.getvalue().encode('utf-8-sig')
+        validate_vocab_csv_bytes(encoded)
+        _atomic_write_bytes(VOCAB_CACHE_FILE, encoded)
+
         self.vocab_mgr.categories.clear()
         self.vocab_mgr.all_tags.clear()
         self.vocab_mgr.load_vocabulary()

@@ -22,14 +22,62 @@ import time
 from datetime import datetime, timezone
 from PyQt6.QtCore import QObject, pyqtSignal
 
-from src.database.database import FileIndexer, to_canonical_id
+from src.database.database import FileIndexer, ensure_local_missing_pending_table, to_canonical_id
 from src.database.search import SearchEngine
+from src.drive.link_validation import VALIDATED_LINK_STATUSES
 from src.drive.match import normalize_aggressive
 from src.utils.utils import extrair_ano_banco_imagens
 
 
 THUMBNAIL_CACHE_DIR = "assets/thumbnail_cache"
 _YEAR_RE = re.compile(r"[\\/](19\d\d|20\d\d)(?:[\\/]|$)")
+_DRIVE_LINK_ID_RE = re.compile(r"(?:/file/d/|[?&]id=)([A-Za-z0-9_-]{10,})")
+
+
+def _extract_drive_id_from_link(link: str | None) -> str:
+    if not link or not isinstance(link, str):
+        return ""
+    m = _DRIVE_LINK_ID_RE.search(link)
+    return m.group(1) if m else ""
+
+
+def _proven_drive_id_for_local(cursor, file_id: str | None, web_link: str | None = None) -> str:
+    """Retorna o drive_id comprovado para um registro local.
+
+    Regra de segurança: se existir uma validação registrada em `drive_link_validation`
+    para `file_id` com status rejeitado/não-aprovado (ex.: `hash_mismatch`, `conflict`,
+    `missing_remote`), bloqueia categoricamente qualquer fallback por `webContentLink`.
+    """
+    canon_fid = to_canonical_id(file_id) if file_id else ""
+    if canon_fid:
+        try:
+            row = cursor.execute(
+                "SELECT drive_id, status FROM drive_link_validation WHERE local_file_id = ? LIMIT 1",
+                (canon_fid,),
+            ).fetchone()
+            if row is not None:
+                drive_id, status = row[0], row[1]
+                if drive_id and status in VALIDATED_LINK_STATUSES:
+                    return str(drive_id)
+                # Validação explícita negativa/não-aprovada anula qualquer link antigo.
+                return ""
+        except Exception:
+            pass
+    if web_link:
+        did = _extract_drive_id_from_link(web_link)
+        if did:
+            return did
+    if canon_fid and web_link is None:
+        try:
+            row = cursor.execute(
+                "SELECT webContentLink FROM files WHERE file_id = ? AND source = 'local' LIMIT 1",
+                (canon_fid,),
+            ).fetchone()
+            if row and row[0]:
+                return _extract_drive_id_from_link(row[0])
+        except Exception:
+            pass
+    return ""
 
 
 def _extract_year(path_str: str) -> str | None:
@@ -237,6 +285,14 @@ def heal_single_record_in_db(
         except Exception:
             pass
 
+        try:
+            cursor.execute(
+                "DELETE FROM local_missing_pending WHERE file_id IN (?, ?)",
+                (old_file_id, canon_new_id),
+            )
+        except Exception:
+            pass
+
         if commit and conn:
             conn.commit()
         return True
@@ -245,11 +301,22 @@ def heal_single_record_in_db(
         return False
 
 
-def resolve_and_heal_local_path(file_item: dict | None, indexer: FileIndexer | None = None) -> str | None:
+def resolve_and_heal_local_path(
+    file_item: dict | None,
+    indexer: FileIndexer | None = None,
+    *,
+    allow_disk_walk: bool = False,
+    commit: bool = True,
+) -> str | None:
     """
     Resolve o caminho real em disco para `file_item`.
-    Se o caminho salvo no banco estiver desatualizado (arquivo movido de pasta),
-    localiza o arquivo no disco, atualiza `file_item` em memória e cura o registro no SQLite.
+
+    Proteções:
+    - Por padrão (`allow_disk_walk=False`), NUNCA executa `os.walk()` no acervo,
+      evitando congelamento da interface e sobrecarga do Google Drive Desktop.
+    - No fallback via SQLite, só cura/transfere metadados quando a identidade no
+      Drive (`drive_id` comprovado) coincide e há exatamente um candidato único
+      existente no disco (nunca chuta por nome/tamanho nem aceita ambiguidade).
     """
     if not file_item or not isinstance(file_item, dict):
         return None
@@ -278,25 +345,43 @@ def resolve_and_heal_local_path(file_item: dict | None, indexer: FileIndexer | N
             indexer = None
 
     try:
-        # 1. Consultar se já existe outro registro válido no banco com mesmo nome
+        # 1. Consulta rápida no SQLite — exige identidade comprovada no Drive e candidato único
         if indexer is not None:
             indexer.ensure_conn()
-            indexer.cursor.execute(
-                "SELECT file_id, path, size FROM files WHERE LOWER(name) = LOWER(?) AND source = 'local'",
-                (name,),
+            old_fid = to_canonical_id(file_item.get("file_id") or file_item.get("id") or old_path)
+            old_drive_id = _proven_drive_id_for_local(
+                indexer.cursor, old_fid, file_item.get("webContentLink")
             )
-            for fid, db_path, db_size in indexer.cursor.fetchall():
-                if db_path and os.path.exists(db_path):
-                    if not expected_size or int(db_size or 0) == expected_size:
-                        old_fid = file_item.get("file_id") or file_item.get("id") or to_canonical_id(old_path)
-                        if old_fid and old_fid != fid:
-                            heal_single_record_in_db(indexer.cursor, indexer.conn, old_fid, db_path)
-                        file_item["path"] = db_path
-                        file_item["physical_path"] = db_path
-                        file_item["id"] = to_canonical_id(db_path)
-                        return db_path
+            if old_drive_id:
+                indexer.cursor.execute(
+                    """SELECT file_id, path, size, webContentLink
+                       FROM files
+                       WHERE LOWER(name) = LOWER(?) AND source = 'local'""",
+                    (name,),
+                )
+                proven_matches = []
+                for fid, db_path, db_size, wlink in indexer.cursor.fetchall():
+                    if not db_path or not os.path.exists(db_path):
+                        continue
+                    if expected_size and int(db_size or 0) != expected_size:
+                        continue
+                    cand_drive_id = _proven_drive_id_for_local(indexer.cursor, fid, wlink)
+                    if cand_drive_id and cand_drive_id == old_drive_id:
+                        proven_matches.append((fid, db_path))
 
-        # 2. Busca rápida no disco: primeiro na pasta do mesmo Ano, depois nas raízes configuradas
+                if len(proven_matches) == 1:
+                    fid, db_path = proven_matches[0]
+                    if old_fid and old_fid != fid:
+                        heal_single_record_in_db(indexer.cursor, indexer.conn, old_fid, db_path, commit=commit)
+                    file_item["path"] = db_path
+                    file_item["physical_path"] = db_path
+                    file_item["id"] = to_canonical_id(db_path)
+                    return db_path
+
+        if not allow_disk_walk:
+            return None
+
+        # 2. Varredura física explícita (apenas quando opt-in com allow_disk_walk=True)
         from src.utils.config_manager import ConfigManager
         scan_roots = ConfigManager().get_resolved_scan_paths(persist=False) or []
         search_dirs = []
@@ -345,17 +430,15 @@ def resolve_and_heal_local_path(file_item: dict | None, indexer: FileIndexer | N
                             matches.append((score, full_p))
 
             if matches:
-                # Se já encontrou dentro da pasta do mesmo ano, não precisa varrer todos os outros anos
                 break
 
-        if matches:
-            matches.sort(key=lambda x: x[0], reverse=True)
+        if len(matches) == 1:
             best_path = matches[0][1]
             canon_best = to_canonical_id(best_path)
             if indexer is not None:
                 old_fid = file_item.get("file_id") or file_item.get("id") or to_canonical_id(old_path)
                 if old_fid:
-                    heal_single_record_in_db(indexer.cursor, indexer.conn, old_fid, best_path)
+                    heal_single_record_in_db(indexer.cursor, indexer.conn, old_fid, best_path, commit=commit)
             file_item["path"] = canon_best
             file_item["physical_path"] = best_path
             file_item["id"] = canon_best
@@ -377,33 +460,27 @@ def resolve_and_heal_local_path(file_item: dict | None, indexer: FileIndexer | N
 def find_relocated_record_for_disk_entry(cursor, name: str, size: int, entry_path: str):
     """
     Procura no SQLite um registro `source='local'` cujo `path` antigo não existe mais
-    no disco e que corresponda ao arquivo recém-encontrado em `entry_path`.
-    Retorna a tupla `(file_id, path, description, thumbnailLink, thumbnailPath, webContentLink, starred, thumbnailRotation, modifiedTime, size)`
-    ou `None`.
+    no disco e que corresponda univocamente ao arquivo em `entry_path`.
+    Rejeita ambiguidade (múltiplos candidatos) para nunca transferir metadados à cópia errada.
     """
     try:
         cursor.execute(
             """SELECT file_id, path, description, thumbnailLink, thumbnailPath,
                       webContentLink, starred, thumbnailRotation, modifiedTime, size
                FROM files
-               WHERE (LOWER(name) = LOWER(?) OR name_aggressive = ?)
+               WHERE LOWER(name) = LOWER(?)
                  AND size = ?
                  AND source = 'local'
                  AND mimeType != 'folder'""",
-            (name, normalize_aggressive(name), size),
+            (name, size),
         )
         candidates = []
         for row in cursor.fetchall():
-            fid, old_p = row[0], row[1]
+            old_p = row[1]
             if old_p and not os.path.exists(old_p):
-                score = _path_similarity_score(old_p, entry_path)
-                # Priorizar registros que possuem tags/descrição
-                if (row[2] or "").strip():
-                    score += 500
-                candidates.append((score, row))
-        if candidates:
-            candidates.sort(key=lambda x: x[0], reverse=True)
-            return candidates[0][1]
+                candidates.append(row)
+        if len(candidates) == 1:
+            return candidates[0]
     except Exception as exc:
         logging.debug("Erro em find_relocated_record_for_disk_entry: %s", exc)
     return None
@@ -887,6 +964,25 @@ def reconcile_moved_paths(
         if new_file_items:
             for i in range(0, len(new_file_items), 500):
                 indexer.save_files_in_batch(new_file_items[i:i + 500], source="local")
+
+        # Limpar pendências de conferência já resolvidas (arquivos removidos ou encontrados no disco)
+        try:
+            ensure_local_missing_pending_table(cursor)
+            cursor.execute(
+                "DELETE FROM local_missing_pending WHERE file_id NOT IN (SELECT file_id FROM files)"
+            )
+            present_pending = [
+                (r[0],)
+                for r in cursor.execute("SELECT file_id FROM local_missing_pending").fetchall()
+                if r[0] in disk_files or r[0] in disk_folders
+            ]
+            if present_pending:
+                cursor.executemany(
+                    "DELETE FROM local_missing_pending WHERE file_id = ?",
+                    present_pending,
+                )
+        except Exception:
+            pass
 
         indexer.conn.commit()
 

@@ -1276,6 +1276,36 @@ class DriveFileGalleryApp(QMainWindow):
                 'Aguarde a gravação/execução terminar. Para interromper a preparação de tags, use Cancelar preparação na barra inferior.')
             event.ignore()
             return
+        self._closing = True
+        self._folder_sync_pending_request = None
+        sync_workers = []
+        active_sync = getattr(self, '_folder_sync_active_thread', None)
+        if active_sync is not None:
+            sync_workers.append(active_sync)
+        for w in list(getattr(self, '_folder_sync_threads', []) or []):
+            if w not in sync_workers:
+                sync_workers.append(w)
+        for w in sync_workers:
+            try:
+                w.cancel()
+            except Exception:
+                pass
+        still_running = False
+        for w in sync_workers:
+            try:
+                if w.isRunning() and not w.wait(3000):
+                    still_running = True
+            except Exception:
+                pass
+        if still_running:
+            self._closing = False
+            QMessageBox.information(
+                self,
+                'Operação em andamento',
+                'Aguarde a conferência da pasta terminar antes de fechar o aplicativo.',
+            )
+            event.ignore()
+            return
         super().closeEvent(event)
 
     def _backup_local_catalog(self):

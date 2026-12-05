@@ -30,6 +30,15 @@ class SearchEngine:
     def clear_cache(self):
         self._paged_cache.clear()
 
+    def _has_local_missing_pending_table(self):
+        try:
+            row = self.indexer.cursor.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='local_missing_pending' LIMIT 1"
+            ).fetchone()
+            return bool(row)
+        except Exception:
+            return False
+
     @staticmethod
     def _extract_inline_filters(search_term):
         filters = {}
@@ -457,6 +466,11 @@ class SearchEngine:
                     elif tf == 'untagged':
                         where_parts.append("(description IS NULL OR TRIM(description) = '')")
 
+            if self._has_local_missing_pending_table():
+                where_parts.append(
+                    "(source != 'local' OR NOT EXISTS (SELECT 1 FROM local_missing_pending lmp WHERE lmp.file_id = files.file_id))"
+                )
+
             details_query = f"SELECT file_id, name, path, mimeType, source, description, thumbnailLink, thumbnailPath, size, modifiedTime, createdTime, parentId, starred, webContentLink, thumbnailRotation FROM files"
             
             # Remover o bloqueio global de pastas na busca normal
@@ -588,9 +602,17 @@ class SearchEngine:
                         files_where_clauses.append("(description IS NOT NULL AND TRIM(description) != '')")
                     elif tf == 'untagged':
                         files_where_clauses.append("(description IS NULL OR TRIM(description) = '')")
-            query = f"SELECT file_id, name, path, mimeType, source, description, thumbnailLink, thumbnailPath, size, modifiedTime, createdTime, parentId, starred, webContentLink, thumbnailRotation FROM files WHERE {' AND '.join(files_where_clauses)} ORDER BY {order_by_clause} LIMIT ? OFFSET ?"
+            if self._has_local_missing_pending_table():
+                files_where_clauses.append(
+                    "(source != 'local' OR NOT EXISTS (SELECT 1 FROM local_missing_pending lmp WHERE lmp.file_id = files.file_id))"
+                )
+            where_sql = f" WHERE {' AND '.join(files_where_clauses)}" if files_where_clauses else ""
+            query = f"SELECT file_id, name, path, mimeType, source, description, thumbnailLink, thumbnailPath, size, modifiedTime, createdTime, parentId, starred, webContentLink, thumbnailRotation FROM files{where_sql} ORDER BY {order_by_clause} LIMIT ? OFFSET ?"
             if explorer_special:
-                query = query.replace("WHERE", "WHERE source = 'local' AND")
+                if " WHERE " in query:
+                    query = query.replace(" WHERE ", " WHERE source = 'local' AND ", 1)
+                else:
+                    query = query.replace(" ORDER BY ", " WHERE source = 'local' ORDER BY ", 1)
             files_params.extend([page_size, offset])
             self.indexer.cursor.execute(query, files_params)
             rows = self.indexer.cursor.fetchall()

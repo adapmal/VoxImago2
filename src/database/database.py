@@ -35,6 +35,24 @@ def to_canonical_id(fid: str | None) -> str | None:
     return fid
 
 
+def ensure_local_missing_pending_table(cursor) -> None:
+    """Mantém registros locais ausentes preservados como pendentes de conferência."""
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS local_missing_pending (
+            file_id TEXT PRIMARY KEY,
+            path TEXT,
+            parentId TEXT,
+            name TEXT,
+            detected_at INTEGER,
+            reason TEXT
+        )
+    ''')
+    cursor.execute(
+        'CREATE INDEX IF NOT EXISTS idx_local_missing_pending_parent '
+        'ON local_missing_pending(parentId)'
+    )
+
+
 class FileIndexer:
 
     def buscar_drive_por_metadados(self, termo):
@@ -359,6 +377,7 @@ class FileIndexer:
         self._migrate_add_normalized_columns()
         from src.drive.link_validation import ensure_validation_table
         ensure_validation_table(self.cursor)
+        ensure_local_missing_pending_table(self.cursor)
         self.cursor.execute('''
                             CREATE VIRTUAL TABLE IF NOT EXISTS search_index USING fts5(
                                 name,

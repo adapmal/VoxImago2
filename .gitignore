@@ -22,6 +22,10 @@ data/catalog_backups/
 data/*.adoption.json
 data/voximago-instance.lock
 data/staging_queue.db*
+data/vocab_cache.csv
+data/insync_suffix_repair/
+data/passo2_journal/
+data/git_migration_backups/
 *.db
 *.db-shm
 *.db-wal
@@ -143,6 +147,7 @@ config/settings.json
 settings.json
 config/staging_queue.json
 staging_queue.json
+config/vocab_cache.csv
 config/backups/
 local_settings.py
 .env.local
