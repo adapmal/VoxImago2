@@ -45,6 +45,16 @@ from src.drive.match import (
     extract_drive_file_id,
 )
 from src.database.search import SearchEngine
+from src.utils.exif_utils import (
+    FILE_ATTRIBUTE_PINNED,
+    FILE_ATTRIBUTE_UNPINNED,
+    _VIRTUAL_VOLUME_DRIVER_TOKENS,
+    _VIRTUAL_VOLUME_LABEL_TOKENS,
+    _compressed_disk_size_windows,
+    inspect_drive_volume,
+    strip_win_long_path_prefix,
+    win_long_path,
+)
 
 
 FOLDER_MIME = 'application/vnd.google-apps.folder'
@@ -172,16 +182,43 @@ def extension(value):
 
 
 def is_online_only(path):
-    """Consulta atributos Windows via stat sem abrir o arquivo para hidratacao."""
+    """Consulta residencia Windows (atributos + volume virtual) sem abrir nem hidratar o arquivo."""
+    clean_path = strip_win_long_path_prefix(path)
+    if not clean_path:
+        return False, None, 'local_missing'
+    if clean_path.startswith('\\\\'):
+        return True, None, 'residency_unknown_pending'
+    drive_letter = ntpath.splitdrive(clean_path)[0].upper()
+    stat_target = win_long_path(clean_path)
     try:
-        info = os.stat(path)
+        info = os.stat(stat_target)
     except OSError:
         return False, None, 'local_missing'
     if not stat.S_ISREG(info.st_mode):
         return False, None, 'not_regular_file'
-    attrs = getattr(info, 'st_file_attributes', 0)
+    if drive_letter == 'O:':
+        return True, info, 'online_only_pending'
+    attrs = int(getattr(info, 'st_file_attributes', 0) or 0)
     if attrs & ONLINE_ONLY_ATTRIBUTES:
         return True, info, 'online_only_pending'
+    if (attrs & FILE_ATTRIBUTE_UNPINNED) and info.st_size > 0:
+        disk_size = _compressed_disk_size_windows(stat_target)
+        if disk_size is None:
+            return True, info, 'residency_unknown_pending'
+        if disk_size == 0:
+            return True, info, 'online_only_pending'
+    if sys.platform == 'win32' and drive_letter:
+        identified, label, fs_name, dos_dev = inspect_drive_volume(drive_letter)
+        if not identified:
+            return True, info, 'residency_unknown_pending'
+        label_low = (label or '').casefold()
+        driver_low = f'{fs_name or ""} {dos_dev or ""}'.casefold()
+        is_virtual = (
+            any(tok in label_low for tok in _VIRTUAL_VOLUME_LABEL_TOKENS)
+            or any(tok in driver_low for tok in _VIRTUAL_VOLUME_DRIVER_TOKENS)
+        )
+        if is_virtual and not (attrs & FILE_ATTRIBUTE_PINNED):
+            return True, info, 'online_only_pending'
     return False, info, ''
 
 
@@ -241,8 +278,9 @@ class HashBudget:
 
         digest = hashlib.md5()
         bytes_this_file = 0
+        open_target = win_long_path(path)
         try:
-            with open(path, 'rb') as stream:
+            with open(open_target, 'rb') as stream:
                 while True:
                     self._check_cancelled()
                     chunk = stream.read(8 * 1024 * 1024)
@@ -253,7 +291,7 @@ class HashBudget:
                     if self.progress_callback and online:
                         self.progress_callback(path, bytes_this_file, actual_size)
                 info_fd = os.fstat(stream.fileno())
-            info_after = os.stat(path)
+            info_after = os.stat(open_target)
         except RevalidationCancelled:
             raise
         except OSError as exc:

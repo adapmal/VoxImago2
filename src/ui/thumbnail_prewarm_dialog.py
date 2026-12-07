@@ -17,7 +17,10 @@ from PyQt6.QtWidgets import (
     QVBoxLayout,
 )
 
-from src.services.thumbnail_prewarm import FolderThumbnailPrewarmWorker
+from src.services.thumbnail_prewarm import (
+    FolderLinkValidationWorker,
+    FolderThumbnailPrewarmWorker,
+)
 from src.services.thumbnail_service import (
     THUMBNAIL_MODE_AUTO,
     THUMBNAIL_MODE_CLOUD_ONLY,
@@ -46,7 +49,7 @@ class ThumbnailPrewarmDialog(QDialog):
         self.config_mgr = ConfigManager()
 
         self._thread: QThread | None = None
-        self._worker: FolderThumbnailPrewarmWorker | None = None
+        self._worker: FolderThumbnailPrewarmWorker | FolderLinkValidationWorker | None = None
         self._running = False
         self._close_after_cancel = False
 
@@ -118,15 +121,23 @@ class ThumbnailPrewarmDialog(QDialog):
 
         buttons = QHBoxLayout()
         self.start_btn = QPushButton('⚡ Iniciar preparação')
+        self.validate_btn = QPushButton('🔐 Validar vínculos (só metadados)')
+        self.validate_btn.setToolTip(
+            'Confere nome, tamanho e hierarquia dos vínculos desta pasta no Google Drive '
+            'sem abrir nem baixar nenhum arquivo original, mantendo ambiguidades bloqueadas.'
+        )
+        self.validate_btn.setEnabled(bool(self.drive_service and self.db_name))
         self.cancel_btn = QPushButton('Cancelar')
         self.cancel_btn.setEnabled(False)
         self.close_btn = QPushButton('Fechar')
 
         self.start_btn.clicked.connect(self._start)
+        self.validate_btn.clicked.connect(self._start_link_validation)
         self.cancel_btn.clicked.connect(self._cancel)
         self.close_btn.clicked.connect(self.accept)
 
         buttons.addWidget(self.start_btn)
+        buttons.addWidget(self.validate_btn)
         buttons.addWidget(self.cancel_btn)
         buttons.addStretch()
         buttons.addWidget(self.close_btn)
@@ -139,20 +150,31 @@ class ThumbnailPrewarmDialog(QDialog):
         cached = int(stats.get('cached', 0) or 0)
         local_gen = int(stats.get('generated_local', 0) or 0)
         cloud_dl = int(stats.get('downloaded_cloud', 0) or 0)
-        online_unavail = int(stats.get('unavailable_online_only', 0) or 0)
-        failed = int(stats.get('failed', 0) or 0)
-        return (
-            f'<b>Progresso:</b> {done:,} / {total:,}<br>'
-            f'• Já existentes no cache: <b>{cached:,}</b><br>'
-            f'• Geradas localmente: <b>{local_gen:,}</b><br>'
-            f'• Baixadas da nuvem (Drive): <b>{cloud_dl:,}</b><br>'
-            f'• Somente online / sem miniatura: <b>{online_unavail:,}</b><br>'
-            f'• Falhas: <b>{failed:,}</b>'
-        )
+        unvalidated = int(stats.get('blocked_unvalidated_link', 0) or 0)
+        missing_link = int(stats.get('blocked_missing_drive_link', 0) or 0)
+        no_thumb = int(stats.get('blocked_no_cloud_thumbnail', 0) or 0)
+        auth_net = int(stats.get('blocked_auth_or_network', 0) or 0)
+        other_online = int(stats.get('blocked_other_online_only', 0) or 0)
+        failed_other = int(stats.get('failed_other', stats.get('failed', 0)) or 0)
+        lines = [
+            f'<b>Progresso:</b> {done:,} / {total:,}',
+            f'• Já existentes no cache: <b>{cached:,}</b>',
+            f'• Geradas localmente: <b>{local_gen:,}</b>',
+            f'• Baixadas da nuvem (Drive): <b>{cloud_dl:,}</b>',
+            f'• Bloqueadas — vínculo ainda não validado: <b>{unvalidated:,}</b>',
+            f'• Sem vínculo com o Drive: <b>{missing_link:,}</b>',
+            f'• Drive sem miniatura disponível: <b>{no_thumb:,}</b>',
+            f'• Falha de autenticação ou rede: <b>{auth_net:,}</b>',
+        ]
+        if other_online > 0:
+            lines.append(f'• Puladas (somente online / modo local): <b>{other_online:,}</b>')
+        lines.append(f'• Outras falhas: <b>{failed_other:,}</b>')
+        return '<br>'.join(lines)
 
     def _set_running_ui(self, running: bool) -> None:
         self._running = running
         self.start_btn.setEnabled(not running)
+        self.validate_btn.setEnabled((not running) and bool(self.drive_service and self.db_name))
         self.mode_combo.setEnabled(not running)
         self.subfolders_cb.setEnabled(not running)
         self.cancel_btn.setEnabled(running)
@@ -190,6 +212,131 @@ class ThumbnailPrewarmDialog(QDialog):
         self._worker.finished.connect(self._on_finished)
         self._worker.failed.connect(self._on_failed)
         self._thread.start()
+
+    def _start_link_validation(self) -> None:
+        if self._running or not self.drive_service or not self.db_name:
+            return
+        scan_roots = []
+        try:
+            scan_roots = list(self.config_mgr.get_resolved_scan_paths(persist=False) or [])
+        except Exception:
+            scan_roots = []
+        if not scan_roots:
+            QMessageBox.warning(
+                self,
+                'Pasta raiz não configurada',
+                'Não foi possível identificar a pasta raiz local configurada para validar a hierarquia dos vínculos.',
+            )
+            return
+
+        drive_id = None
+        try:
+            drive_id = self.config_mgr.get_current_drive_id()
+        except Exception:
+            drive_id = None
+
+        self._close_after_cancel = False
+        self._set_running_ui(True)
+        self.progress_bar.setRange(0, 0)
+        self.status_label.setText('Validando vínculos da pasta por metadados (sem baixar originais)...')
+
+        api_lk = getattr(self.thumbnail_service, '_api_lock', None)
+        self._thread = QThread(self)
+        self._worker = FolderLinkValidationWorker(
+            self.folder_path,
+            db_name=self.db_name,
+            service=self.drive_service,
+            scan_roots=scan_roots,
+            drive_id=drive_id,
+            include_subfolders=self.subfolders_cb.isChecked(),
+            api_lock=api_lk,
+        )
+        self._worker.moveToThread(self._thread)
+        self._thread.started.connect(self._worker.run)
+        self._worker.progress.connect(self._on_validation_progress)
+        self._worker.finished.connect(self._on_validation_finished)
+        self._worker.failed.connect(self._on_failed)
+        self._thread.start()
+
+    def _on_validation_progress(self, done: int, total: int, message: str) -> None:
+        if total > 0:
+            self.progress_bar.setRange(0, total)
+            self.progress_bar.setValue(min(done, total))
+        else:
+            self.progress_bar.setRange(0, 0)
+        self.status_label.setText(message)
+
+    def _on_validation_finished(self, payload: dict) -> None:
+        if not self._cleanup_thread():
+            QTimer.singleShot(100, lambda: self._on_validation_finished(payload))
+            return
+        self.progress_bar.setRange(0, 1)
+        self.progress_bar.setValue(1)
+        if self.thumbnail_service is not None and hasattr(self.thumbnail_service, 'clear_negative_cache'):
+            try:
+                self.thumbnail_service.clear_negative_cache()
+            except Exception:
+                pass
+
+        if payload.get('cancelled'):
+            self.status_label.setText('Validação de vínculos cancelada (nenhuma gravação foi aplicada).')
+        else:
+            summary = payload.get('summary') or {}
+            applied_counts = payload.get('applied_counts') or {}
+            validated = int(applied_counts.get('validated', 0) or 0)
+            already = int(summary.get('already_validated', 0) or 0)
+            blocked = int(summary.get('blocked', 0) or 0)
+            reasons = summary.get('blocked_by_reason') or {}
+            skipped_by_reason = payload.get('skipped_by_reason')
+            if skipped_by_reason is None:
+                skipped_by_reason = {
+                    k: int(v) for k, v in applied_counts.items()
+                    if k != 'validated' and int(v or 0) > 0
+                }
+            skipped_total = sum(int(v or 0) for v in skipped_by_reason.values())
+
+            skipped_lines = ''.join(
+                f'<br>&nbsp;&nbsp;– {k}: <b>{int(v):,}</b>'
+                for k, v in sorted(skipped_by_reason.items())
+                if int(v or 0) > 0
+            )
+            reason_lines = ''.join(
+                f'<br>&nbsp;&nbsp;– {k}: <b>{int(v):,}</b>'
+                for k, v in sorted(reasons.items())
+                if int(v or 0) > 0
+            )
+            self.counters_label.setText(
+                f'<b>Validação por metadados (sem leitura de originais):</b><br>'
+                f'• Novos vínculos validados: <b>{validated:,}</b><br>'
+                f'• Já validados anteriormente: <b>{already:,}</b><br>'
+                f'• Pulados na revalidação antes de gravar: <b>{skipped_total:,}</b>{skipped_lines}<br>'
+                f'• Mantidos bloqueados na análise: <b>{blocked:,}</b>{reason_lines}'
+            )
+            has_pending = (blocked > 0) or (skipped_total > 0)
+            if validated > 0 and has_pending:
+                self.status_label.setText(
+                    f'Validação concluída com pendências: {validated:,} vínculo(s) validado(s), '
+                    f'{skipped_total:,} pulado(s) antes de gravar e {blocked:,} bloqueado(s). '
+                    'Clique em "Iniciar preparação" para baixar as miniaturas dos vínculos validados.'
+                )
+            elif validated > 0:
+                self.status_label.setText(
+                    f'Validação concluída ({validated:,} vínculo(s) validado(s)). '
+                    'Clique em "Iniciar preparação" para baixar as miniaturas da nuvem.'
+                )
+            elif has_pending:
+                self.status_label.setText(
+                    f'Validação concluída com pendências: nenhum novo vínculo foi gravado '
+                    f'({skipped_total:,} pulado(s) na revalidação, {blocked:,} bloqueado(s)).'
+                )
+            elif already > 0:
+                self.status_label.setText('Todos os vínculos elegíveis desta pasta já estavam validados.')
+            else:
+                self.status_label.setText('Nenhum vínculo elegível encontrado nesta pasta.')
+
+        if self._close_after_cancel:
+            self._close_after_cancel = False
+            super().done(QDialog.DialogCode.Rejected)
 
     def _cancel(self) -> None:
         if self._worker is not None:
@@ -235,7 +382,23 @@ class ThumbnailPrewarmDialog(QDialog):
                 'Preparação cancelada. Todas as miniaturas concluídas permanecem salvas no cache do VoxImago.'
             )
         else:
-            self.status_label.setText('Preparação concluída!')
+            unvalidated = int(stats.get('blocked_unvalidated_link', 0) or 0)
+            has_pending = (
+                int(stats.get('unavailable_online_only', 0) or 0) > 0
+                or int(stats.get('failed', 0) or 0) > 0
+            )
+            if has_pending and unvalidated > 0:
+                self.status_label.setText(
+                    f'Preparação concluída com pendências: {unvalidated:,} item(ns) bloqueado(s) '
+                    'porque o vínculo com o Drive ainda não foi validado. '
+                    'Use "Validar vínculos (só metadados)" para liberar as prévias sem baixar originais.'
+                )
+            elif has_pending:
+                self.status_label.setText(
+                    'Preparação concluída com pendências. Confira acima o motivo exato dos itens não preparados.'
+                )
+            else:
+                self.status_label.setText('Preparação concluída!')
 
         parent = self.parent()
         if parent is not None and hasattr(parent, 'file_list_view') and parent.file_list_view:

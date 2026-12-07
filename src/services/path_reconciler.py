@@ -107,7 +107,8 @@ def _compute_local_thumb_key(path: str, mtime: int | str, size: int | str, rotat
     rot = int(rotation or 0) % 360
     if rot not in (0, 90, 180, 270):
         rot = 0
-    raw = f"{path}|{mtime}|{size}|rotation={rot}"
+    renderer = '|tiff-tones-v2' if os.path.splitext(path or '')[1].lower() in ('.tif', '.tiff') else ''
+    raw = f"{path}|{mtime}|{size}|rotation={rot}{renderer}"
     return hashlib.sha1(raw.encode()).hexdigest()
 
 
@@ -121,14 +122,15 @@ def migrate_thumbnail_cache_file(
     rotation: int = 0,
     existing_thumbs: set[str] | None = None,
 ) -> str | None:
-    """Copia a miniatura em cache da chave antiga para a chave do novo caminho."""
+    """Copia a miniatura em cache da chave antiga para a chave canonica do novo caminho."""
     try:
         if existing_thumbs is not None and not existing_thumbs:
             return None
         if existing_thumbs is None and not os.path.isdir(THUMBNAIL_CACHE_DIR):
             return None
-        new_key = _compute_local_thumb_key(new_path, new_mtime, new_size, rotation)
-        for old_p in {old_path, os.path.normpath(old_path), os.path.normcase(os.path.normpath(old_path))}:
+        canon_new = os.path.normcase(os.path.normpath(new_path)) if new_path else ''
+        new_key = _compute_local_thumb_key(canon_new, new_mtime, new_size, rotation)
+        for old_p in dict.fromkeys((old_path, os.path.normpath(old_path), os.path.normcase(os.path.normpath(old_path)))):
             old_key = _compute_local_thumb_key(old_p, old_mtime, old_size, rotation)
             if old_key == new_key:
                 continue

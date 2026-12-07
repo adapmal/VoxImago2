@@ -18,6 +18,12 @@ from typing import Any
 from PyQt6.QtCore import QObject, pyqtSignal
 
 from src.database.database import to_canonical_id
+from src.services.drive_link_validator import (
+    GoogleApiClientAdapter,
+    MetadataValidationCancelled,
+    analyze_metadata_link_validations,
+    apply_metadata_link_validations,
+)
 from src.services.thumbnail_service import (
     PRIORITY_PREWARM,
     THUMBNAIL_MODE_AUTO,
@@ -26,6 +32,7 @@ from src.services.thumbnail_service import (
     THUMBNAIL_MODE_PREFER_CLOUD,
     ThumbnailOutcome,
     ThumbnailService,
+    classify_thumbnail_block_reason,
     item_supports_thumbnail,
     normalize_thumbnail_mode,
     resolve_thumbnail_for_item,
@@ -42,8 +49,17 @@ class PrewarmStats:
     generated_local: int = 0
     downloaded_cloud: int = 0
     unavailable_online_only: int = 0
+    blocked_unvalidated_link: int = 0
+    blocked_missing_drive_link: int = 0
+    blocked_no_cloud_thumbnail: int = 0
+    blocked_auth_or_network: int = 0
+    blocked_other_online_only: int = 0
     failed: int = 0
+    failed_other: int = 0
     cancelled: bool = False
+
+    def has_pending(self) -> bool:
+        return (self.unavailable_online_only > 0) or (self.failed > 0)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -317,8 +333,23 @@ class FolderThumbnailPrewarmWorker(QObject):
             stats.downloaded_cloud += 1
         elif outcome.status == 'unavailable_online_only':
             stats.unavailable_online_only += 1
+            reason = classify_thumbnail_block_reason(outcome.status, outcome.detail)
+            if reason == 'unvalidated_link':
+                stats.blocked_unvalidated_link += 1
+            elif reason == 'missing_drive_link':
+                stats.blocked_missing_drive_link += 1
+            elif reason == 'drive_no_thumbnail':
+                stats.blocked_no_cloud_thumbnail += 1
+            elif reason == 'auth_or_network':
+                stats.blocked_auth_or_network += 1
+            else:
+                stats.blocked_other_online_only += 1
         else:
             stats.failed += 1
+            if classify_thumbnail_block_reason(outcome.status, outcome.detail) == 'auth_or_network':
+                stats.blocked_auth_or_network += 1
+            else:
+                stats.failed_other += 1
 
     def run(self) -> None:
         stats = PrewarmStats()
@@ -402,12 +433,13 @@ class FolderThumbnailPrewarmWorker(QObject):
                 self._run_direct(stats, pending, fresh_links)
 
             stats.cancelled = self.is_cancelled()
-            self.progress.emit(
-                stats.to_dict(),
-                'Preparação cancelada (miniaturas concluídas preservadas).'
-                if stats.cancelled
-                else 'Preparação de miniaturas concluída.',
-            )
+            if stats.cancelled:
+                final_msg = 'Preparação cancelada (miniaturas concluídas preservadas).'
+            elif stats.has_pending():
+                final_msg = 'Preparação concluída com pendências.'
+            else:
+                final_msg = 'Preparação de miniaturas concluída.'
+            self.progress.emit(stats.to_dict(), final_msg)
             self.finished.emit(stats.to_dict())
         except Exception as exc:
             logging.exception('Erro durante preparacao de miniaturas da pasta.')
@@ -503,3 +535,90 @@ class FolderThumbnailPrewarmWorker(QObject):
                 self._cond.wait(timeout=0.2)
                 if self.thumbnail_service._shutdown:
                     break
+
+
+class FolderLinkValidationWorker(QObject):
+    """Worker cancelavel para validacao direcionada de vinculos da pasta (somente metadados)."""
+
+    progress = pyqtSignal(int, int, str)  # (done, total, status_message)
+    finished = pyqtSignal(dict)           # summary dict
+    failed = pyqtSignal(str)
+
+    def __init__(
+        self,
+        folder_path: str,
+        *,
+        db_name: str,
+        service,
+        scan_roots: tuple[str, ...] | list[str],
+        drive_id: str | None = None,
+        include_subfolders: bool = False,
+        api_lock: threading.Lock | None = None,
+    ):
+        super().__init__()
+        self.folder_path = folder_path
+        self.db_name = db_name
+        self.service = service
+        self.scan_roots = tuple(scan_roots or ())
+        self.drive_id = drive_id
+        self.include_subfolders = bool(include_subfolders)
+        self.api_lock = api_lock
+        self._cancel_event = threading.Event()
+
+    def cancel(self) -> None:
+        self._cancel_event.set()
+
+    def is_cancelled(self) -> bool:
+        return self._cancel_event.is_set()
+
+    def run(self) -> None:
+        try:
+            self.progress.emit(0, 0, 'Consultando metadados dos vínculos no Google Drive (sem baixar originais)...')
+            adapter = GoogleApiClientAdapter(
+                self.service,
+                api_lock=self.api_lock,
+                cancel_check=self.is_cancelled,
+            )
+
+            def _on_prog(idx: int, total: int, name: str) -> None:
+                if idx == 1 or idx % 5 == 0 or idx == total:
+                    self.progress.emit(idx, total, f'Analisando vínculos ({idx:,}/{total:,}): {name}')
+
+            plan = analyze_metadata_link_validations(
+                db_name=self.db_name,
+                adapter=adapter,
+                scan_roots=self.scan_roots,
+                expected_drive_id=self.drive_id,
+                folder_path=self.folder_path,
+                include_subfolders=self.include_subfolders,
+                cancel_check=self.is_cancelled,
+                progress_callback=_on_prog,
+            )
+            if self.is_cancelled():
+                self.finished.emit({'cancelled': True, 'summary': plan.get('summary', {}), 'applied_counts': {}})
+                return
+
+            def _on_apply_prog(idx: int, total: int, name: str) -> None:
+                if idx == 1 or idx % 5 == 0 or idx == total:
+                    self.progress.emit(idx, total, f'Revalidando e gravando ({idx:,}/{total:,}): {name}')
+
+            applied = apply_metadata_link_validations(
+                plan,
+                adapter=adapter,
+                db_name=self.db_name,
+                verify_plan_sha=True,
+                cancel_check=self.is_cancelled,
+                progress_callback=_on_apply_prog,
+            )
+            self.finished.emit({
+                'cancelled': False,
+                'summary': plan.get('summary', {}),
+                'applied_counts': applied.get('counts', {}),
+                'skipped_total': int(applied.get('skipped_total', 0) or 0),
+                'skipped_by_reason': dict(applied.get('skipped_by_reason') or {}),
+            })
+        except MetadataValidationCancelled:
+            self.finished.emit({'cancelled': True, 'summary': {}, 'applied_counts': {}, 'skipped_total': 0, 'skipped_by_reason': {}})
+        except Exception as exc:
+            logging.exception('Erro durante validacao de vinculos por metadados.')
+            self.failed.emit(str(exc))

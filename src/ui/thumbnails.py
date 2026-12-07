@@ -542,12 +542,17 @@ class ThumbnailManager:
     def _resolve_local_path(file_item) -> str | None:
         if not file_item:
             return None
+        from src.utils.exif_utils import win_long_path
         local_path = file_item.get('physical_path') or file_item.get('orig_path') or file_item.get('path') or ''
-        if local_path and os.path.exists(local_path) and not os.path.isdir(local_path):
-            return local_path
+        if local_path:
+            probe = win_long_path(local_path)
+            if os.path.exists(probe) and not os.path.isdir(probe):
+                return probe
         orig = file_item.get('orig_path') or ''
-        if orig and orig != local_path and os.path.exists(orig) and not os.path.isdir(orig):
-            return orig
+        if orig and orig != local_path:
+            probe_orig = win_long_path(orig)
+            if os.path.exists(probe_orig) and not os.path.isdir(probe_orig):
+                return probe_orig
         return None
 
     @staticmethod
@@ -909,25 +914,67 @@ class ThumbnailManager:
 
 class ThumbnailCache:
     @staticmethod
+    def normalize_cache_path(path: str) -> str:
+        """Normaliza caminho para chave canonica imune a caixa e separadores (/ vs \\)."""
+        if not path:
+            return ''
+        from src.utils.exif_utils import strip_win_long_path_prefix
+        cleaned = strip_win_long_path_prefix(str(path))
+        return os.path.normcase(os.path.normpath(cleaned))
+
+    @staticmethod
+    def _hash_local_key(path: str, mtime: str, size: str, rotation: int) -> str:
+        # Renovação seletiva: TIFFs antigos podem estar pretos por escala incorreta.
+        # Preserva a preferência de rotação e todas as outras chaves de cache.
+        renderer = '|tiff-tones-v2' if os.path.splitext(path)[1].lower() in ('.tif', '.tiff') else ''
+        return hashlib.sha1(
+            f"{path}|{mtime}|{size}|rotation={rotation}{renderer}".encode()
+        ).hexdigest()
+
+    @staticmethod
     def get_thumbnail_cache_key(file_item):
         rotation = _rotation_degrees(file_item)
         if file_item.get('source') == 'local':
-            path = file_item.get('physical_path') or file_item.get('orig_path') or file_item.get('path') or ''
+            raw_path = file_item.get('physical_path') or file_item.get('orig_path') or file_item.get('path') or ''
+            canon_path = ThumbnailCache.normalize_cache_path(raw_path)
             mtime = str(file_item.get('modifiedTime', ''))
             size = str(file_item.get('size', ''))
-            # Renovação seletiva: TIFFs antigos podem estar pretos por escala incorreta.
-            # Preserva a preferência de rotação e todas as outras chaves de cache.
-            renderer = '|tiff-tones-v2' if os.path.splitext(path)[1].lower() in ('.tif', '.tiff') else ''
-            key = hashlib.sha1(
-                f"{path}|{mtime}|{size}|rotation={rotation}{renderer}".encode()
-            ).hexdigest()
-        else:
-            file_id = file_item.get('id') or file_item.get('file_id') or ''
-            modified_time = str(file_item.get('modifiedTime', ''))
-            key = hashlib.sha1(
-                f"{file_id}|{modified_time}|rotation={rotation}".encode()
-            ).hexdigest()
-        return key
+            return ThumbnailCache._hash_local_key(canon_path, mtime, size, rotation)
+        file_id = file_item.get('id') or file_item.get('file_id') or ''
+        modified_time = str(file_item.get('modifiedTime', ''))
+        return hashlib.sha1(
+            f"{file_id}|{modified_time}|rotation={rotation}".encode()
+        ).hexdigest()
+
+    @staticmethod
+    def get_candidate_thumbnail_cache_keys(file_item) -> list[str]:
+        """Retorna [chave_canonica, chaves_legadas...] preservando acesso a miniaturas antigas."""
+        rotation = _rotation_degrees(file_item)
+        if file_item.get('source') != 'local':
+            return [ThumbnailCache.get_thumbnail_cache_key(file_item)]
+
+        raw_path = str(
+            file_item.get('physical_path')
+            or file_item.get('orig_path')
+            or file_item.get('path')
+            or ''
+        )
+        mtime = str(file_item.get('modifiedTime', ''))
+        size = str(file_item.get('size', ''))
+
+        from src.utils.exif_utils import strip_win_long_path_prefix
+        stripped = strip_win_long_path_prefix(raw_path)
+        canon_path = os.path.normcase(os.path.normpath(stripped)) if stripped else ''
+        norm_only = os.path.normpath(stripped) if stripped else ''
+
+        keys: list[str] = []
+        seen: set[str] = set()
+        for candidate_path in (canon_path, stripped, norm_only):
+            key = ThumbnailCache._hash_local_key(candidate_path, mtime, size, rotation)
+            if key not in seen:
+                seen.add(key)
+                keys.append(key)
+        return keys
 
     @staticmethod
     def ensure_thumbnail_cache_dir():
@@ -946,16 +993,23 @@ class ThumbnailCache:
 
     @staticmethod
     def is_thumbnail_cached(file_item):
-        path_jpg = ThumbnailCache.get_thumbnail_cache_path(file_item, 'jpg')
-        path_png = ThumbnailCache.get_thumbnail_cache_path(file_item, 'png')
-        return os.path.exists(path_png) or os.path.exists(path_jpg)
+        ThumbnailCache.ensure_thumbnail_cache_dir()
+        for key in ThumbnailCache.get_candidate_thumbnail_cache_keys(file_item):
+            if os.path.exists(os.path.join(THUMBNAIL_CACHE_DIR, f"{key}.png")):
+                return True
+            if os.path.exists(os.path.join(THUMBNAIL_CACHE_DIR, f"{key}.jpg")):
+                return True
+        return False
 
     @staticmethod
     def get_existing_thumbnail_cache_path(file_item):
-        path_png = ThumbnailCache.get_thumbnail_cache_path(file_item, 'png')
-        path_jpg = ThumbnailCache.get_thumbnail_cache_path(file_item, 'jpg')
-        if os.path.exists(path_png):
-            return path_png
-        if os.path.exists(path_jpg):
-            return path_jpg
-        return path_png
+        ThumbnailCache.ensure_thumbnail_cache_dir()
+        keys = ThumbnailCache.get_candidate_thumbnail_cache_keys(file_item)
+        for key in keys:
+            path_png = os.path.join(THUMBNAIL_CACHE_DIR, f"{key}.png")
+            if os.path.exists(path_png):
+                return path_png
+            path_jpg = os.path.join(THUMBNAIL_CACHE_DIR, f"{key}.jpg")
+            if os.path.exists(path_jpg):
+                return path_jpg
+        return os.path.join(THUMBNAIL_CACHE_DIR, f"{keys[0]}.png")

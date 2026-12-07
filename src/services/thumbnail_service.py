@@ -111,21 +111,29 @@ def _is_trusted_google_https_url(url: str) -> bool:
     return any(host == suf.lstrip('.') or host.endswith(suf) for suf in _GOOGLE_TRUSTED_SUFFIXES)
 
 
-def resolve_validated_drive_id(
+def diagnose_validated_drive_id(
     file_item: dict[str, Any],
     *,
     db_name: str | None = None,
-) -> tuple[str | None, str]:
-    """Resolve (drive_id, cached_thumbnail_link) SOMENTE por vinculo positivamente validado.
+) -> tuple[str | None, str, str]:
+    """Diagnostica e resolve (drive_id, cached_thumbnail_link, reason) SOMENTE por vinculo validado.
 
     Regras fail-closed para arquivos locais:
     - Exige tabela ``drive_link_validation`` acessivel em ``db_name``.
     - Exige registro de validacao positiva (status em VALIDATED_LINK_STATUSES) para o MESMO drive_id.
     - Divergencia entre webContentLink do item/banco e drive_link_validation bloqueia a busca.
     - Ausencia de validacao ou qualquer erro de consulta bloqueia a busca (nunca usa ID nao validado).
+
+    Motivos retornados em ``reason``:
+      - ``'ok'``
+      - ``'missing_drive_link'``
+      - ``'unvalidated_link'``
+      - ``'rejected_link'``
+      - ``'mismatched_drive_id'``
+      - ``'validation_db_unavailable'``
     """
     if not file_item:
-        return None, ''
+        return None, '', 'missing_drive_link'
 
     source = (file_item.get('source') or '').strip().lower()
     cached_thumb = (file_item.get('thumbnailLink') or '').strip()
@@ -133,15 +141,16 @@ def resolve_validated_drive_id(
     if source == 'drive':
         raw_id = str(file_item.get('id') or file_item.get('file_id') or '').strip()
         if raw_id and _DRIVE_ID_RE.match(raw_id):
-            return raw_id, cached_thumb
-        return None, ''
-
-    if not db_name or not os.path.exists(db_name):
-        return None, ''
+            return raw_id, cached_thumb, 'ok'
+        return None, '', 'missing_drive_link'
 
     item_web_drive_id = extract_drive_file_id(
         file_item.get('webContentLink') or file_item.get('webViewLink') or ''
     )
+
+    if not db_name or not os.path.exists(db_name):
+        return None, '', ('validation_db_unavailable' if item_web_drive_id else 'missing_drive_link')
+
     raw_local_id = str(
         file_item.get('file_id')
         or file_item.get('id')
@@ -152,16 +161,18 @@ def resolve_validated_drive_id(
     canon_local_id = to_canonical_id(local_path) if local_path else ''
     candidates = [v for v in dict.fromkeys((canon_local_id, raw_local_id, local_path)) if v]
     if not candidates:
-        return None, ''
+        return None, '', 'missing_drive_link'
 
     conn = None
+    db_web_drive_id = None
+    val_by_id: dict[str, LinkValidation] = {}
+    val_table_missing = False
     try:
         conn = sqlite3.connect(f'file:{db_name}?mode=ro', uri=True, timeout=3.0)
         cur = conn.cursor()
         placeholders = ','.join('?' for _ in candidates)
 
         # 1. Consultar webContentLink e thumbnailLink na tabela files.
-        db_web_drive_id = None
         cur.execute(
             f"SELECT COALESCE(webContentLink, ''), COALESCE(thumbnailLink, '') "
             f"FROM files WHERE file_id IN ({placeholders}) OR path IN ({placeholders}) LIMIT 1",
@@ -173,17 +184,23 @@ def resolve_validated_drive_id(
             if not cached_thumb and row[1]:
                 cached_thumb = str(row[1]).strip()
 
-        # 2. Consultar validacao positiva na tabela drive_link_validation (erro ou tabela ausente -> bloqueia!).
-        cur.execute(
-            "SELECT local_file_id, drive_id, status, "
-            "COALESCE(remote_md5, ''), COALESCE(local_md5, '') "
-            f"FROM drive_link_validation WHERE local_file_id IN ({placeholders})",
-            candidates,
-        )
-        val_by_id = {r[0]: LinkValidation(*r) for r in cur.fetchall()}
+        # 2. Consultar validacao positiva na tabela drive_link_validation (erro -> bloqueia!).
+        try:
+            cur.execute(
+                "SELECT local_file_id, drive_id, status, "
+                "COALESCE(remote_md5, ''), COALESCE(local_md5, '') "
+                f"FROM drive_link_validation WHERE local_file_id IN ({placeholders})",
+                candidates,
+            )
+            val_by_id = {r[0]: LinkValidation(*r) for r in cur.fetchall()}
+        except sqlite3.OperationalError as exc:
+            if 'no such table' in str(exc).casefold():
+                val_table_missing = True
+            else:
+                raise
     except Exception:
         logging.debug('Falha ao consultar drive_link_validation; busca na nuvem bloqueada (fail-closed).', exc_info=True)
-        return None, ''
+        return None, '', 'validation_db_unavailable'
     finally:
         if conn is not None:
             try:
@@ -191,26 +208,74 @@ def resolve_validated_drive_id(
             except Exception:
                 pass
 
+    if not item_web_drive_id and not db_web_drive_id:
+        return None, '', 'missing_drive_link'
+
+    if val_table_missing:
+        return None, '', 'unvalidated_link'
+
     val = None
     for cand in candidates:
         if cand in val_by_id:
             val = val_by_id[cand]
             break
 
-    if val is None or val.status not in VALIDATED_LINK_STATUSES:
-        return None, ''
+    if val is None:
+        return None, '', 'unvalidated_link'
+    if val.status not in VALIDATED_LINK_STATUSES:
+        return None, '', 'rejected_link'
     if not val.drive_id or not _DRIVE_ID_RE.match(val.drive_id):
-        return None, ''
+        return None, '', 'mismatched_drive_id'
 
     # Exigir concordancia exata de ID entre webContentLink (item/banco) e drive_link_validation.
     if item_web_drive_id and item_web_drive_id != val.drive_id:
-        return None, ''
+        return None, '', 'mismatched_drive_id'
     if db_web_drive_id and db_web_drive_id != val.drive_id:
-        return None, ''
-    if not item_web_drive_id and not db_web_drive_id:
-        return None, ''
+        return None, '', 'mismatched_drive_id'
 
-    return val.drive_id, cached_thumb
+    return val.drive_id, cached_thumb, 'ok'
+
+
+def resolve_validated_drive_id(
+    file_item: dict[str, Any],
+    *,
+    db_name: str | None = None,
+) -> tuple[str | None, str]:
+    """Wrapper compativel: retorna ``(drive_id, cached_thumbnail_link)`` apenas se validado."""
+    drive_id, cached_thumb, _reason = diagnose_validated_drive_id(file_item, db_name=db_name)
+    return drive_id, cached_thumb
+
+
+def classify_thumbnail_block_reason(status: str, detail: str = '') -> str:
+    """Classifica o motivo exato de bloqueio/indisponibilidade para diagnostico claro na UI."""
+    st = (status or '').strip().lower()
+    if st in ('cached', 'generated_local', 'downloaded_cloud'):
+        return 'ok'
+    det = (detail or '').strip().lower()
+    if any(tok in det for tok in (
+        'unvalidated_link',
+        'rejected_link',
+        'mismatched_drive_id',
+        'validation_db_unavailable',
+        'no_validated_drive_id',
+    )):
+        return 'unvalidated_link'
+    if 'missing_drive_link' in det:
+        return 'missing_drive_link'
+    if any(tok in det for tok in (
+        'auth_or_network',
+        'drive_disconnected',
+        'http_401',
+        'http_403',
+        'http_5',
+        'http_error:',
+    )):
+        return 'auth_or_network'
+    if any(tok in det for tok in ('drive_no_thumbnail', 'http_404', 'http_410')):
+        return 'drive_no_thumbnail'
+    if st == 'unavailable_online_only':
+        return 'online_only_skipped'
+    return 'failed'
 
 
 def _extract_bearer_token(
@@ -244,13 +309,13 @@ def _query_drive_thumbnail_link(
     service,
     drive_id: str,
     api_lock: threading.Lock,
-) -> tuple[bool, str]:
+) -> tuple[bool, str, str]:
     """Consulta thumbnailLink fresco via Drive API v3 (thread-safe via api_lock).
 
-    Retorna ``(has_thumbnail, thumbnail_link)``.
+    Retorna ``(has_thumbnail, thumbnail_link, error_detail)``.
     """
     if service is None or not drive_id:
-        return False, ''
+        return False, '', 'auth_or_network:drive_disconnected'
     try:
         with api_lock:
             meta = service.files().get(
@@ -259,13 +324,13 @@ def _query_drive_thumbnail_link(
                 fields='id,hasThumbnail,thumbnailLink',
             ).execute()
         if not isinstance(meta, dict):
-            return False, ''
+            return False, '', ''
         link = (meta.get('thumbnailLink') or '').strip()
         has_thumb = bool(meta.get('hasThumbnail', bool(link)))
-        return (has_thumb and bool(link)), link
-    except Exception:
+        return (has_thumb and bool(link)), link, ''
+    except Exception as exc:
         logging.debug('Falha ao consultar thumbnailLink no Drive para %s.', drive_id, exc_info=True)
-        return False, ''
+        return False, '', f'auth_or_network:api_error:{exc}'
 
 
 def fetch_cloud_thumbnail(
@@ -291,11 +356,11 @@ def fetch_cloud_thumbnail(
         return 'cached', ThumbnailCache.get_existing_thumbnail_cache_path(file_item), 'already_cached'
 
     if service is None:
-        return 'unavailable_online_only', '', 'drive_disconnected'
+        return 'unavailable_online_only', '', 'auth_or_network:drive_disconnected'
 
-    drive_id, cached_link = resolve_validated_drive_id(file_item, db_name=db_name)
+    drive_id, cached_link, diag_reason = diagnose_validated_drive_id(file_item, db_name=db_name)
     if not drive_id:
-        return 'unavailable_online_only', '', 'no_validated_drive_id'
+        return 'unavailable_online_only', '', diag_reason
 
     api_lk = api_lock or threading.Lock()
     auth_lk = auth_lock or threading.Lock()
@@ -311,8 +376,10 @@ def fetch_cloud_thumbnail(
     elif cached_link:
         thumb_url = cached_link
     else:
-        has_thumb, thumb_url = _query_drive_thumbnail_link(service, drive_id, api_lk)
+        has_thumb, thumb_url, api_err = _query_drive_thumbnail_link(service, drive_id, api_lk)
         queried_fresh = True
+        if api_err:
+            return 'failed', '', api_err
         if not has_thumb or not thumb_url:
             return 'unavailable_online_only', '', 'drive_no_thumbnail'
 
@@ -330,7 +397,7 @@ def fetch_cloud_thumbnail(
         except Exception as exc:
             if attempt == 0:
                 continue
-            return 'failed', '', f'http_error:{exc}'
+            return 'failed', '', f'auth_or_network:http_error:{exc}'
 
         if resp.status_code == 200 and resp.content:
             saved = save_cloud_thumbnail_bytes(resp.content, file_item, max_size=max_size)
@@ -343,8 +410,10 @@ def fetch_cloud_thumbnail(
             if resp.status_code == 401:
                 force_token_refresh = True
             if not queried_fresh:
-                has_thumb, new_link = _query_drive_thumbnail_link(service, drive_id, api_lk)
+                has_thumb, new_link, api_err = _query_drive_thumbnail_link(service, drive_id, api_lk)
                 queried_fresh = True
+                if api_err:
+                    return 'failed', '', api_err
                 if not has_thumb or not new_link:
                     return 'unavailable_online_only', '', 'drive_no_thumbnail_after_refresh'
                 thumb_url = new_link
@@ -354,6 +423,8 @@ def fetch_cloud_thumbnail(
 
         if resp.status_code in (404, 410):
             return 'unavailable_online_only', '', f'http_{resp.status_code}'
+        if resp.status_code in (401, 403) or resp.status_code >= 500:
+            return 'failed', '', f'auth_or_network:http_{resp.status_code}'
         return 'failed', '', f'http_{resp.status_code}'
 
     return 'failed', '', 'exhausted_attempts'
@@ -594,7 +665,7 @@ class ThumbnailService(QObject):
         self._seq = 0
         self._queued_priority: dict[str, int] = {}
         self._running_keys: set[str] = set()
-        self._negative_cache: dict[str, tuple[str, float]] = {}
+        self._negative_cache: dict[str, tuple[str, str, float]] = {}
         self._shutdown = False
 
         self._api_lock = threading.Lock()
@@ -619,7 +690,7 @@ class ThumbnailService(QObject):
         with self._cond:
             self._negative_cache.clear()
 
-    def get_last_negative_status(self, file_item: dict[str, Any]) -> str | None:
+    def get_last_negative_info(self, file_item: dict[str, Any]) -> tuple[str, str] | None:
         if not file_item:
             return None
         cache_key = ThumbnailCache.get_thumbnail_cache_key(file_item)
@@ -627,11 +698,19 @@ class ThumbnailService(QObject):
             entry = self._negative_cache.get(cache_key)
             if not entry:
                 return None
-            st, ts = entry
+            st, det, ts = entry
             if (time.monotonic() - ts) <= self.negative_ttl_s:
-                return st
+                return st, det
             self._negative_cache.pop(cache_key, None)
             return None
+
+    def get_last_negative_status(self, file_item: dict[str, Any]) -> str | None:
+        info = self.get_last_negative_info(file_item)
+        return info[0] if info is not None else None
+
+    def get_last_negative_detail(self, file_item: dict[str, Any]) -> str:
+        info = self.get_last_negative_info(file_item)
+        return info[1] if info is not None else ''
 
     def request(
         self,
@@ -672,7 +751,7 @@ class ThumbnailService(QObject):
                 self._negative_cache.pop(cache_key, None)
             elif priority != PRIORITY_PREWARM:
                 neg = self._negative_cache.get(cache_key)
-                if neg and (time.monotonic() - neg[1]) <= self.negative_ttl_s:
+                if neg and (time.monotonic() - neg[2]) <= self.negative_ttl_s:
                     if priority == PRIORITY_DETAILS and on_done is None:
                         item_key = str(file_item.get('id') or file_item.get('file_id') or file_item.get('path') or '')
                         self.thumbnailReady.emit(item_key, neg[0], '')
@@ -799,7 +878,7 @@ class ThumbnailService(QObject):
                         self._running_keys.discard(cache_key)
                         if outcome is not None:
                             if outcome.status in ('unavailable_online_only', 'failed'):
-                                self._negative_cache[cache_key] = (outcome.status, time.monotonic())
+                                self._negative_cache[cache_key] = (outcome.status, outcome.detail, time.monotonic())
                             else:
                                 self._negative_cache.pop(cache_key, None)
                         is_shutting_down = self._shutdown

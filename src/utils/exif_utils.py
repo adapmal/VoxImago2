@@ -73,13 +73,38 @@ def is_google_drive_virtual_volume(drive_letter: str) -> bool:
     return False
 
 
+def win_long_path(file_path: str | None) -> str:
+    """Adiciona prefixo extended-length (\\\\?\\) no Windows apenas para caminhos >= 248 chars."""
+    raw = str(file_path or '')
+    if not raw or sys.platform != 'win32':
+        return raw
+    if raw.startswith('\\\\?\\') or len(raw) < 248:
+        return raw
+    abs_p = ntpath.abspath(raw)
+    if abs_p.startswith('\\\\?\\'):
+        return abs_p
+    if abs_p.startswith('\\\\'):
+        return '\\\\?\\UNC\\' + abs_p[2:]
+    return '\\\\?\\' + abs_p
+
+
+def strip_win_long_path_prefix(file_path: str | None) -> str:
+    """Remove prefixo extended-length (\\\\?\\ ou \\\\?\\UNC\\) para normalizacao de chave."""
+    raw = str(file_path or '')
+    if raw.startswith('\\\\?\\UNC\\'):
+        return '\\\\' + raw[8:]
+    if raw.startswith('\\\\?\\'):
+        return raw[4:]
+    return raw
+
+
 def _compressed_disk_size_windows(file_path: str) -> int | None:
     if sys.platform != 'win32':
         return None
     try:
         k32 = ctypes.windll.kernel32
         high = ctypes.c_ulong(0)
-        low = k32.GetCompressedFileSizeW(str(file_path), ctypes.byref(high))
+        low = k32.GetCompressedFileSizeW(win_long_path(file_path), ctypes.byref(high))
         if low == 0xFFFFFFFF and ctypes.GetLastError() != 0:
             return None
         return (int(high.value) << 32) + int(low)
@@ -97,13 +122,15 @@ def classify_media_residency(file_path: str | None) -> tuple[str, str]:
     """
     if not file_path:
         return 'unknown', 'empty_path'
-    if str(file_path).startswith('\\\\'):
+    clean_path = strip_win_long_path_prefix(file_path)
+    if clean_path.startswith('\\\\'):
         return 'unknown', 'unc_network_path'
-    drive_letter = ntpath.splitdrive(file_path)[0].upper()
+    drive_letter = ntpath.splitdrive(clean_path)[0].upper()
     if drive_letter == 'O:':
         return 'non_resident', 'virtual_drive_O'
+    stat_target = win_long_path(clean_path)
     try:
-        info = os.stat(file_path)
+        info = os.stat(stat_target)
     except OSError:
         return 'unknown', 'stat_failed'
     if not stat.S_ISREG(info.st_mode):
@@ -114,7 +141,7 @@ def classify_media_residency(file_path: str | None) -> tuple[str, str]:
         return 'non_resident', 'online_only_attr'
 
     if (attrs & FILE_ATTRIBUTE_UNPINNED) and info.st_size > 0:
-        disk_size = _compressed_disk_size_windows(file_path)
+        disk_size = _compressed_disk_size_windows(stat_target)
         if disk_size is None:
             return 'unknown', 'unpinned_disk_size_unknown'
         if disk_size == 0:

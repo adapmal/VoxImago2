@@ -125,6 +125,16 @@ class FileDetailsPanel(QFrame):
         self.thumbnail_label.setStyleSheet("background-color: #2D2D2D; border-radius: 6px;")
         self.content_layout.addWidget(self.thumbnail_label, alignment=Qt.AlignmentFlag.AlignCenter)
 
+        self.lbl_thumb_status = QLabel("")
+        self.lbl_thumb_status.setWordWrap(True)
+        self.lbl_thumb_status.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_thumb_status.setStyleSheet(
+            "color: #FFD166; background-color: #3A3222; border: 1px solid #66542E; "
+            "border-radius: 4px; padding: 5px 8px; font-size: 11px;"
+        )
+        self.lbl_thumb_status.setVisible(False)
+        self.content_layout.addWidget(self.lbl_thumb_status)
+
         self.btn_download_thumb = QPushButton("⬇️ Baixar original e gerar miniatura")
         self.btn_download_thumb.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_download_thumb.setToolTip(
@@ -526,6 +536,8 @@ class FileDetailsPanel(QFrame):
         self.current_files_list = []
         self._is_batch_mode = False
         self.exif_container.setVisible(False)
+        if hasattr(self, 'lbl_thumb_status'):
+            self.lbl_thumb_status.setVisible(False)
         if hasattr(self, 'btn_download_thumb'):
             self.btn_download_thumb.setVisible(False)
         self.hide()
@@ -588,6 +600,9 @@ class FileDetailsPanel(QFrame):
     def _load_thumbnail(self, file_item):
         self.thumbnail_label.setPixmap(ThumbnailManager.get_generic_thumbnail(
             file_item.get('mimeType'), size=(300, 300)))
+        if hasattr(self, 'lbl_thumb_status'):
+            self.lbl_thumb_status.setVisible(False)
+            self.lbl_thumb_status.setText("")
         if hasattr(self, 'btn_download_thumb'):
             self.btn_download_thumb.setVisible(False)
             self.btn_download_thumb.setEnabled(True)
@@ -631,21 +646,51 @@ class FileDetailsPanel(QFrame):
                 parent_app = getattr(self, 'parent_app', None)
                 if parent_app is not None and hasattr(parent_app, 'request_priority_thumbnail'):
                     thumb_svc = getattr(parent_app, 'thumbnail_service', None)
-                    last_neg = (
-                        thumb_svc.get_last_negative_status(file_item)
-                        if thumb_svc is not None
+                    last_info = (
+                        thumb_svc.get_last_negative_info(file_item)
+                        if thumb_svc is not None and hasattr(thumb_svc, 'get_last_negative_info')
                         else None
                     )
+                    last_neg = (
+                        last_info[0]
+                        if last_info is not None
+                        else (thumb_svc.get_last_negative_status(file_item) if thumb_svc is not None else None)
+                    )
+                    last_detail = last_info[1] if last_info is not None else ''
                     if last_neg == 'unavailable_online_only':
-                        self._show_manual_download_button_if_applicable(file_item)
+                        self._show_manual_download_button_if_applicable(file_item, detail=last_detail)
                     else:
                         parent_app.request_priority_thumbnail(file_item)
         except Exception:
             pass
 
-    def _show_manual_download_button_if_applicable(self, file_item):
+    def _show_manual_download_button_if_applicable(self, file_item, detail: str = ''):
         if not file_item or self._inspection_only or not hasattr(self, 'btn_download_thumb'):
             return
+        if hasattr(self, 'lbl_thumb_status'):
+            from src.services.thumbnail_service import classify_thumbnail_block_reason
+            reason = classify_thumbnail_block_reason('unavailable_online_only', detail)
+            reason_messages = {
+                'unvalidated_link': (
+                    "⚠️ Vínculo com o Drive ainda não validado — prévia na nuvem bloqueada por segurança."
+                ),
+                'missing_drive_link': (
+                    "☁️ Arquivo somente online sem vínculo com o Google Drive."
+                ),
+                'drive_no_thumbnail': (
+                    "☁️ Google Drive ainda não possui miniatura pronta para este arquivo."
+                ),
+                'auth_or_network': (
+                    "🔌 Sem conexão ou autenticação no Google Drive para obter a miniatura."
+                ),
+            }
+            self.lbl_thumb_status.setText(
+                reason_messages.get(
+                    reason,
+                    "☁️ Arquivo somente online (original não foi baixado automaticamente).",
+                )
+            )
+            self.lbl_thumb_status.setVisible(True)
         local_path = file_item.get('physical_path') or file_item.get('orig_path') or file_item.get('path')
         if local_path:
             self.btn_download_thumb.setText("⬇️ Baixar original e gerar miniatura")
@@ -665,7 +710,14 @@ class FileDetailsPanel(QFrame):
             if ThumbnailCache.is_thumbnail_cached(curr):
                 self._load_thumbnail(curr)
         elif status == 'unavailable_online_only':
-            self._show_manual_download_button_if_applicable(curr)
+            parent_app = getattr(self, 'parent_app', None)
+            thumb_svc = getattr(parent_app, 'thumbnail_service', None)
+            detail = (
+                thumb_svc.get_last_negative_detail(curr)
+                if thumb_svc is not None and hasattr(thumb_svc, 'get_last_negative_detail')
+                else ''
+            )
+            self._show_manual_download_button_if_applicable(curr, detail=detail)
         elif status == 'failed' and hasattr(self, 'btn_download_thumb') and self.btn_download_thumb.isVisible():
             self.btn_download_thumb.setText("⬇️ Tentar novamente (baixar original)")
             self.btn_download_thumb.setEnabled(True)
