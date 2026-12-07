@@ -379,6 +379,8 @@ class DriveSync(QObject):
                             if file_parent not in recursive_folders:
                                 continue
 
+                    from src.utils.date_sorting import parse_exif_datetime_to_ts
+                    exif_ts = parse_exif_datetime_to_ts((file.get('imageMediaMetadata') or {}).get('time'))
                     item = {
                         'id': file.get('id'),
                         'name': file.get('name'),
@@ -391,6 +393,7 @@ class DriveSync(QObject):
                         'md5Checksum': file.get('md5Checksum', ''),
                         'modifiedTime': int(datetime.strptime(file.get('modifiedTime'), "%Y-%m-%dT%H:%M:%S.%fZ").timestamp()) if file.get('modifiedTime') else 0,
                         'createdTime': int(datetime.strptime(file.get('createdTime'), "%Y-%m-%dT%H:%M:%S.%fZ").timestamp()) if file.get('createdTime') else 0,
+                        'exif_date_taken': exif_ts,
                         'parentId': file.get('parents', [''])[0] if file.get('parents') else '',
                         'path': None,
                         'webContentLink': file.get('webViewLink', ''),
@@ -464,6 +467,18 @@ class DriveSync(QObject):
                     'sem chegar ao fim.'
                 )
 
+            try:
+                from src.utils.date_sorting import resolve_drive_folder_years
+                drive_years = resolve_drive_folder_years(indexer.cursor)
+                if drive_years:
+                    indexer.cursor.executemany(
+                        "UPDATE files SET folder_year = ? WHERE file_id = ? AND source = 'drive'",
+                        [(yr, fid) for fid, yr in drive_years.items() if yr > 0],
+                    )
+                    indexer.conn.commit()
+            except Exception:
+                logging.debug('Falha ao resolver folder_year do Drive.', exc_info=True)
+
             self.update_status.emit("Finalizando sincronização...")
             self.progress_update.emit(
                 95, f"Finalização: {fusion_count:,} fusões realizadas")
@@ -523,7 +538,10 @@ class DriveSync(QObject):
         valid_items = [
             item for item in page_items
             if item.get('size', 0) > 0 and
-            ((item.get('description') and item.get('description').strip()) or item.get('thumbnailLink') or item.get('webContentLink'))
+            ((item.get('description') and item.get('description').strip())
+             or item.get('thumbnailLink')
+             or item.get('webContentLink')
+             or item.get('exif_date_taken') is not None)
         ]
 
         if not valid_items:
@@ -550,6 +568,7 @@ class DriveSync(QObject):
                         drive_item.get('webContentLink') or None,
                         commit=False,
                         allow_empty_override=False,
+                        exif_date_taken=drive_item.get('exif_date_taken'),
                     )
                     if updated:
                         fusion_count += 1
@@ -585,7 +604,7 @@ class DriveSync(QObject):
             cursor.execute(
                 """
                 SELECT file_id, name, size, description, thumbnailLink,
-                       webContentLink, parentId, mimeType
+                       webContentLink, parentId, mimeType, exif_date_taken
                 FROM files WHERE source='drive' LIMIT ? OFFSET ?
                 """,
                 (batch_size, offset)
@@ -595,8 +614,9 @@ class DriveSync(QObject):
                 break
 
             for (file_id, name, size, description, thumbnailLink,
-                 webContentLink, parent_id, mime_type) in rows:
+                 webContentLink, parent_id, mime_type, exif_ts) in rows:
                 drive_item = {
+                    'exif_date_taken': exif_ts,
                     'id': file_id,
                     'name': name or '',
                     'size': size or 0,
@@ -626,6 +646,7 @@ class DriveSync(QObject):
                             drive_item.get('webContentLink') or None,
                             commit=False,
                             allow_empty_override=False,
+                            exif_date_taken=drive_item.get('exif_date_taken'),
                         )
                         if updated:
                             total_fusions += 1

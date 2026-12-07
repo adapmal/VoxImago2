@@ -20,6 +20,11 @@ from src.services.name_history import (
     history_path,
     history_revision,
 )
+from src.utils.date_sorting import (
+    SQL_ORDER_CREATED_ASC,
+    SQL_ORDER_CREATED_DESC,
+    date_sort_key,
+)
 
 
 class SearchEngine:
@@ -36,6 +41,16 @@ class SearchEngine:
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='local_missing_pending' LIMIT 1"
             ).fetchone()
             return bool(row)
+        except Exception:
+            return False
+
+    def _has_date_sort_columns(self):
+        try:
+            cols = {
+                row[1]
+                for row in self.indexer.cursor.execute("PRAGMA table_info(files)").fetchall()
+            }
+            return {'folder_year', 'exif_date_taken', 'sort_date'}.issubset(cols)
         except Exception:
             return False
 
@@ -363,15 +378,23 @@ class SearchEngine:
         if cache_key in self._paged_cache:
             return self._paged_cache[cache_key]
         offset = page * page_size
+        has_date_cols = self._has_date_sort_columns()
         sort_map = {
-            'name_asc': 'name ASC',
-            'name_desc': 'name DESC',
-            'size_asc': 'size ASC',
-            'size_desc': 'size DESC',
-            'created_desc': 'createdTime DESC',
-            'created_asc': 'createdTime ASC'
+            'name_asc': 'name COLLATE NOCASE ASC, file_id ASC',
+            'name_desc': 'name COLLATE NOCASE DESC, file_id DESC',
+            'size_asc': 'size ASC, name COLLATE NOCASE ASC, file_id ASC',
+            'size_desc': 'size DESC, name COLLATE NOCASE DESC, file_id DESC',
+            'modified_desc': 'modifiedTime DESC, name COLLATE NOCASE DESC, file_id DESC',
+            'modified_asc': 'modifiedTime ASC, name COLLATE NOCASE ASC, file_id ASC',
+            'created_desc': SQL_ORDER_CREATED_DESC if has_date_cols else 'createdTime DESC, name COLLATE NOCASE DESC, file_id DESC',
+            'created_asc': SQL_ORDER_CREATED_ASC if has_date_cols else 'createdTime ASC, name COLLATE NOCASE ASC, file_id ASC',
         }
-        order_by_clause = sort_map.get(sort_by, 'name ASC')
+        order_by_clause = sort_map.get(sort_by, 'name COLLATE NOCASE ASC, file_id ASC')
+        select_cols = (
+            "file_id, name, path, mimeType, source, description, thumbnailLink, thumbnailPath, "
+            "size, modifiedTime, createdTime, parentId, starred, webContentLink, thumbnailRotation"
+            + (", folder_year, exif_date_taken, sort_date" if has_date_cols else "")
+        )
         files_where_clauses = []
         files_params = []
         if search_term:
@@ -471,42 +494,24 @@ class SearchEngine:
                     "(source != 'local' OR NOT EXISTS (SELECT 1 FROM local_missing_pending lmp WHERE lmp.file_id = files.file_id))"
                 )
 
-            details_query = f"SELECT file_id, name, path, mimeType, source, description, thumbnailLink, thumbnailPath, size, modifiedTime, createdTime, parentId, starred, webContentLink, thumbnailRotation FROM files"
-            
-            # Remover o bloqueio global de pastas na busca normal
-            # where_parts.append("mimeType != 'folder'")
-            # where_parts.append("mimeType != 'application/vnd.google-apps.folder'")
-            
+            details_query = f"SELECT {select_cols} FROM files"
+
             if where_parts:
                 details_query += " WHERE " + " AND ".join(where_parts)
 
-            self.indexer.cursor.execute(details_query, filter_params)
-            rows = self.indexer.cursor.fetchall()
-            result = self.indexer._build_file_objects_from_search(rows)
-            if sort_by == 'name_asc':
-                result = sorted(
-                    result, key=lambda x: x.get('name', '').lower())
-            elif sort_by == 'name_desc':
-                result = sorted(result, key=lambda x: x.get(
-                    'name', '').lower(), reverse=True)
-            elif sort_by == 'created_desc':
-                result = sorted(result, key=lambda x: x.get(
-                    'createdTime', 0), reverse=True)
-            elif sort_by == 'created_asc':
-                result = sorted(result, key=lambda x: x.get('createdTime', 0))
-            elif sort_by == 'modified_desc':
-                result = sorted(result, key=lambda x: x.get(
-                    'modifiedTime', 0), reverse=True)
-            elif sort_by == 'modified_asc':
-                result = sorted(result, key=lambda x: x.get('modifiedTime', 0))
-            elif sort_by == 'size_asc':
-                result = sorted(result, key=lambda x: x.get('size', 0))
-            elif sort_by == 'size_desc':
-                result = sorted(result, key=lambda x: x.get(
-                    'size', 0), reverse=True)
-            start = offset
-            end = offset + page_size
-            paged_result = result[start:end]
+            if has_date_cols or sort_by not in ('created_desc', 'created_asc'):
+                # Ordena o conjunto inteiro no SQLite antes de paginar (mesma regra da navegação).
+                details_query += f" ORDER BY {order_by_clause} LIMIT ? OFFSET ?"
+                self.indexer.cursor.execute(details_query, filter_params + [page_size, offset])
+                rows = self.indexer.cursor.fetchall()
+                paged_result = self.indexer._build_file_objects_from_search(rows)
+            else:
+                self.indexer.cursor.execute(details_query, filter_params)
+                rows = self.indexer.cursor.fetchall()
+                result = self.indexer._build_file_objects_from_search(rows)
+                result = sorted(result, key=date_sort_key, reverse=(sort_by == 'created_desc'))
+                paged_result = result[offset:offset + page_size]
+
             self._paged_cache[cache_key] = paged_result
             return paged_result
         else:
@@ -607,7 +612,7 @@ class SearchEngine:
                     "(source != 'local' OR NOT EXISTS (SELECT 1 FROM local_missing_pending lmp WHERE lmp.file_id = files.file_id))"
                 )
             where_sql = f" WHERE {' AND '.join(files_where_clauses)}" if files_where_clauses else ""
-            query = f"SELECT file_id, name, path, mimeType, source, description, thumbnailLink, thumbnailPath, size, modifiedTime, createdTime, parentId, starred, webContentLink, thumbnailRotation FROM files{where_sql} ORDER BY {order_by_clause} LIMIT ? OFFSET ?"
+            query = f"SELECT {select_cols} FROM files{where_sql} ORDER BY {order_by_clause} LIMIT ? OFFSET ?"
             if explorer_special:
                 if " WHERE " in query:
                     query = query.replace(" WHERE ", " WHERE source = 'local' AND ", 1)
@@ -616,25 +621,7 @@ class SearchEngine:
             files_params.extend([page_size, offset])
             self.indexer.cursor.execute(query, files_params)
             rows = self.indexer.cursor.fetchall()
-            files = [
-                {
-                    'id': row[0],
-                    'name': row[1],
-                    'path': row[2],
-                    'mimeType': row[3],
-                    'source': row[4],
-                    'description': row[5],
-                    'thumbnailLink': row[6],
-                    'thumbnailPath': row[7],
-                    'size': row[8],
-                    'modifiedTime': row[9],
-                    'createdTime': row[10],
-                    'parentId': row[11],
-                    'starred': bool(row[12]),
-                    'webContentLink': row[13] if len(row) > 13 else '',
-                    'thumbnailRotation': int(row[14] or 0) if len(row) > 14 else 0,
-                } for row in rows
-            ]
+            files = self.indexer._build_file_objects_from_search(rows)
             self._paged_cache[cache_key] = files
             return files
 

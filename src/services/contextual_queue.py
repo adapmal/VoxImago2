@@ -364,7 +364,12 @@ class QueueCatalog:
                     if column in self.columns:
                         row[column] = (normalize_aggressive(row['name']) if column == 'name_aggressive'
                                        else SearchEngine(None).normalize_text(row['name']))
-                columns = ['path', 'file_id', 'name', 'parentId'] + [c for c in ('name_normalized', 'name_aggressive') if c in self.columns]
+                extra_cols = [c for c in ('name_normalized', 'name_aggressive') if c in self.columns]
+                if 'folder_year' in self.columns:
+                    from src.utils.date_sorting import extract_root_year_from_path
+                    row['folder_year'] = extract_root_year_from_path(target)
+                    extra_cols.append('folder_year')
+                columns = ['path', 'file_id', 'name', 'parentId'] + extra_cols
                 self.conn.execute('UPDATE files SET ' + ','.join(c + '=?' for c in columns) + ' WHERE file_id=?',
                                   [row[c] for c in columns] + [old_id])
                 if 'drive_link_validation' in self.tables:

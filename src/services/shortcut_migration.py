@@ -28,7 +28,12 @@ from src.services.hash_deduplicator import (
 )
 from src.services.snapshot_management import assert_queue_empty
 from src.utils.config_manager import ConfigManager
-from src.services.name_safety import name_key, safe_windows_name
+from src.services.name_safety import (
+    append_windows_suffix,
+    name_key,
+    safe_windows_name,
+    sanitize_windows_name,
+)
 
 SHORTCUT = 'application/vnd.google-apps.shortcut'
 FIELDS = META_FIELDS + ',shortcutDetails,appProperties,webViewLink'
@@ -549,6 +554,7 @@ class ShortcutMigration:
                 inventories[key] = self.api.children_of(parent, drive) if parent else []
             return inventories[key]
         occupied = {}
+        sanitized_folders = 0
         for entry in plan['folders']:
             self.check_cancelled()
             meta = entry['meta']
@@ -561,16 +567,25 @@ class ShortcutMigration:
             owned = [x for x in siblings if key and x.get('appProperties', {}).get(MARKER) == key]
             if len(owned) > 1:
                 raise ValueError('Pasta de destino ambígua; revise antes de importar.')
-            name = owned[0]['name'] if owned else meta['name']
-            if not owned and name_key(name) in names:
-                name += ' [origem ' + meta['id'] + ']'
+            if owned:
+                name = owned[0]['name']
+                was_sanitized = False
+            else:
+                raw_name = meta['name']
+                name = sanitize_windows_name(raw_name, is_file=False, fallback='pasta')
+                was_sanitized = (name != raw_name)
+                if name_key(name) in names:
+                    name = append_windows_suffix(name, ' [origem ' + meta['id'] + ']', is_file=False)
             if ((not owned and name_key(name) in names) or not safe_windows_name(name)):
                 raise ValueError('Nome de pasta indisponível/incompatível: ' + name)
             if owned and (owned[0].get('mimeType') != FOLDER_MIME or
                           sum(name_key(x['name']) == name_key(name) for x in siblings) != 1):
                 raise ValueError('Pasta de destino ambígua: ' + name)
+            if was_sanitized:
+                sanitized_folders += 1
             names.add(name_key(name))
             entry.update(planned_name=name, remote_id=owned[0]['id'] if owned else None,
+                         name_sanitized=was_sanitized,
                          destination_parts=(ancestor['destination_parts'] if ancestor else [plan['destination']['name']]) + [name])
             folders[meta['id']] = entry
         archive = self.archive_drive
@@ -579,6 +594,7 @@ class ShortcutMigration:
             if len(matches) > 1 or matches and matches[0]['mimeType'] != FOLDER_MIME:
                 raise ValueError('Pasta de arquivo ambígua: ' + name)
             archive = matches[0]['id'] if matches else None
+        sanitized_files = 0
         for row in plan['items']:
             folder = folders[row['source']['parents'][0]]
             duplicate = row['action'] == 'duplicate'
@@ -586,15 +602,21 @@ class ShortcutMigration:
             drive = self.archive_drive if duplicate else self.bank
             key = 'archive' if duplicate else (parent or 'planned:' + row['source']['parents'][0])
             names = occupied.setdefault(key, {name_key(x['name']) for x in children(parent, drive)})
-            name = row['source']['name']
+            raw_name = row['source']['name']
+            name = sanitize_windows_name(raw_name, is_file=True, fallback='arquivo')
+            was_sanitized = (name != raw_name)
             if name_key(name) in names:
-                stem, dot, ext = name.rpartition('.')
-                name = (stem if dot else name) + ' [' + row['source']['id'] + ']' + ('.' + ext if dot else '')
+                name = append_windows_suffix(name, ' [' + row['source']['id'] + ']', is_file=True)
             if name_key(name) in names or not safe_windows_name(name):
                 row['error'] = 'Nome final ocupado ou incompatível com Windows; revisão necessária.'
+            if was_sanitized:
+                sanitized_files += 1
             names.add(name_key(name))
             row['destination_name'] = name
+            row['name_sanitized'] = was_sanitized
             row['destination_parts'] = (['_TestesBanco', 'Banco_Apagado', 'APAGAR'] if duplicate else folder['destination_parts']) + [name]
+        plan['sanitized_folders'] = sanitized_folders
+        plan['sanitized_files'] = sanitized_files
         plan['name_plan_version'] = 1
 
     @staticmethod

@@ -26,6 +26,7 @@ data/vocab_cache.csv
 data/insync_suffix_repair/
 data/passo2_journal/
 data/git_migration_backups/
+data/filas_reconstruidas/
 *.db
 *.db-shm
 *.db-wal

@@ -65,6 +65,7 @@ class StagingQueue:
             cls._instance.load_error = None
             cls._instance._autosave_worker = None
             cls._instance._autosave_pending = False
+            cls._instance._autosave_suspended = False
             cls._instance.store = QueueStore(os.path.join('data', 'staging_queue.db'), QUEUE_CACHE_FILE)
             cls._instance._load_from_disk()
             cls._instance.timer = QTimer(cls._instance.signals)
@@ -112,7 +113,30 @@ class StagingQueue:
             return False
         return True
 
+    def suspend_autosave(self):
+        """Suspende o timer e impede novos autosaves durante o encerramento do aplicativo."""
+        self._autosave_suspended = True
+        self._autosave_pending = False
+        timer = getattr(self, 'timer', None)
+        if timer is not None:
+            try:
+                timer.stop()
+            except Exception:
+                pass
+
+    def resume_autosave(self):
+        self._autosave_suspended = False
+        timer = getattr(self, 'timer', None)
+        if timer is not None:
+            try:
+                timer.start()
+            except Exception:
+                pass
+
     def request_autosave(self):
+        if getattr(self, '_autosave_suspended', False):
+            self._autosave_pending = False
+            return
         if self.busy or self.load_error or (self._autosave_worker and self._autosave_worker.isRunning()):
             self._autosave_pending = True
             return
@@ -123,7 +147,7 @@ class StagingQueue:
 
     def release(self):
         self.busy = False
-        if self._autosave_pending:
+        if self._autosave_pending and not getattr(self, '_autosave_suspended', False):
             QTimer.singleShot(0, self.request_autosave)
 
     def effective_description(self, file_item):

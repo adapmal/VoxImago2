@@ -165,6 +165,9 @@ class MainBar(QFrame):
         self.action_reconcile_paths = QAction("🧭 Reconciliar caminhos de arquivos movidos", self)
         self.action_reconcile_paths.setToolTip(
             "Localiza no disco arquivos que foram movidos de pasta e atualiza seus endereços no banco, preservando todas as tags.")
+        self.action_index_exif_dates = QAction("📅 Indexar Datas EXIF (Date Taken)", self)
+        self.action_index_exif_dates.setToolTip(
+            "Preenche em segundo plano o cache de EXIF Date Taken para fotos locais residentes (ignora arquivos somente-online).")
         self.action_insync_suffix_repair = QAction("🔁 Corrigir sufixos (n) do InSync", self)
         self.action_insync_suffix_repair.setToolTip(
             "Corrige arquivos locais presos com sufixo (2)/(3) do InSync quando o Drive possui apenas 1 cópia idêntica sem o sufixo.")
@@ -225,6 +228,33 @@ class MainBar(QFrame):
         self.menu_modes.addAction(self.action_toggle_read_only)
         self.menu_modes.addAction(self.action_toggle_sandbox)
         self.menu_modes.addAction(self.action_create_sandbox_sample)
+        self.menu_modes.addSeparator()
+
+        self.menu_thumb_mode = QMenu("🖼️ Modo de Miniaturas", self.menu_modes)
+        self.thumb_mode_group = QActionGroup(self)
+        self.thumb_mode_group.setExclusive(True)
+        self.thumb_mode_actions = {}
+        thumb_mode_defs = [
+            ('auto', '⚡ Automático (local se residente confirmado · nuvem se somente-online)',
+             'Usa cache próprio; gera local apenas para residentes confirmados e busca miniatura no Drive para somente-online/desconhecidos.'),
+            ('cloud_only', '☁️ Somente miniaturas da nuvem (nunca abre originais — ideal p/ Google Drive Desktop)',
+             'Busca apenas miniaturas prontas do Google Drive, sem nenhum fallback automático para abrir arquivos locais.'),
+            ('prefer_cloud', '🌤️ Preferir nuvem (recorre ao local só se residente confirmado)',
+             'Tenta primeiro a miniatura da nuvem; só gera localmente se a residência em disco for confirmada.'),
+            ('local_only', '💾 Somente geração local (nunca baixar originais)',
+             'Gera miniaturas apenas de arquivos confirmadamente residentes no disco local; pula somente-online e desconhecidos.'),
+        ]
+        current_thumb_mode = (self.config_mgr.get('thumbnail_mode', 'auto') or 'auto').strip().lower()
+        for mode_val, label, tip in thumb_mode_defs:
+            act = QAction(label, self)
+            act.setCheckable(True)
+            act.setToolTip(tip)
+            act.setChecked(current_thumb_mode == mode_val)
+            act.triggered.connect(lambda _checked=False, m=mode_val: self.config_mgr.set('thumbnail_mode', m))
+            self.thumb_mode_group.addAction(act)
+            self.menu_thumb_mode.addAction(act)
+            self.thumb_mode_actions[mode_val] = act
+        self.menu_modes.addMenu(self.menu_thumb_mode)
         self.tools_menu.addMenu(self.menu_modes)
 
         # Submenu Utilitários
@@ -244,6 +274,7 @@ class MainBar(QFrame):
         # Submenu Diagnóstico
         self.menu_diag = QMenu("🩺 Diagnóstico", self.tools_menu)
         self.menu_diag.addAction(self.action_reconcile_paths)
+        self.menu_diag.addAction(self.action_index_exif_dates)
         self.menu_diag.addAction(self.action_insync_suffix_repair)
         self.menu_diag.addAction(self.action_raw_tag_sync)
         self.menu_diag.addAction(self.action_deduplicate_hash)
@@ -298,7 +329,7 @@ class MainBar(QFrame):
             if tip:
                 QToolTip.showText(QCursor.pos(), tip)
 
-        for menu in [self.menu_modes, self.menu_utils, self.menu_diag, self.menu_view]:
+        for menu in [self.menu_modes, self.menu_thumb_mode, self.menu_utils, self.menu_diag, self.menu_view]:
             menu.hovered.connect(show_action_tooltip)
         print('DEBUG: MainBar FIM')
 
@@ -407,6 +438,12 @@ class MainBar(QFrame):
             self.mode_toggle_btn.setToolTip("Modo Edição ativo. Você pode alterar tags, renomear e mover arquivos.")
 
         self.sandbox_badge.setVisible(is_sb)
+        if hasattr(self, 'thumb_mode_actions'):
+            cur_tm = (self.config_mgr.get('thumbnail_mode', 'auto') or 'auto').strip().lower()
+            for mode_val, act in self.thumb_mode_actions.items():
+                act.blockSignals(True)
+                act.setChecked(mode_val == cur_tm)
+                act.blockSignals(False)
 
     def _toggle_read_only_mode(self):
         current = self.config_mgr.is_read_only()

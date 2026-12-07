@@ -125,6 +125,19 @@ class FileDetailsPanel(QFrame):
         self.thumbnail_label.setStyleSheet("background-color: #2D2D2D; border-radius: 6px;")
         self.content_layout.addWidget(self.thumbnail_label, alignment=Qt.AlignmentFlag.AlignCenter)
 
+        self.btn_download_thumb = QPushButton("⬇️ Baixar original e gerar miniatura")
+        self.btn_download_thumb.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_download_thumb.setToolTip(
+            "Arquivo somente-online sem miniatura pronta na nuvem. "
+            "Clique apenas se quiser baixar o original pelo cliente de sincronização para gerar a prévia."
+        )
+        self.btn_download_thumb.setStyleSheet(
+            "background-color: #495057; color: white; font-weight: bold; padding: 5px; font-size: 11px;"
+        )
+        self.btn_download_thumb.clicked.connect(self._force_download_thumbnail_action)
+        self.btn_download_thumb.setVisible(False)
+        self.content_layout.addWidget(self.btn_download_thumb)
+
         # Ações de mídia (Girar e Excluir)
         actions_layout = QHBoxLayout()
         actions_layout.setSpacing(8)
@@ -513,6 +526,8 @@ class FileDetailsPanel(QFrame):
         self.current_files_list = []
         self._is_batch_mode = False
         self.exif_container.setVisible(False)
+        if hasattr(self, 'btn_download_thumb'):
+            self.btn_download_thumb.setVisible(False)
         self.hide()
         self._is_updating = False
 
@@ -573,6 +588,10 @@ class FileDetailsPanel(QFrame):
     def _load_thumbnail(self, file_item):
         self.thumbnail_label.setPixmap(ThumbnailManager.get_generic_thumbnail(
             file_item.get('mimeType'), size=(300, 300)))
+        if hasattr(self, 'btn_download_thumb'):
+            self.btn_download_thumb.setVisible(False)
+            self.btn_download_thumb.setEnabled(True)
+            self.btn_download_thumb.setText("⬇️ Baixar original e gerar miniatura")
 
         if not file_item:
             return
@@ -580,7 +599,7 @@ class FileDetailsPanel(QFrame):
         try:
             cached = None
             fallback_rotation = 0
-            # 1. Se a miniatura já está no cache (usada pela grade, seja de arquivo local ou do Drive)
+            # 1. Se a miniatura já está no cache próprio do VoxImago (local ou baixada do Drive)
             if ThumbnailCache.is_thumbnail_cached(file_item):
                 cached = ThumbnailCache.get_existing_thumbnail_cache_path(file_item)
 
@@ -593,12 +612,6 @@ class FileDetailsPanel(QFrame):
                             fallback_rotation = int(file_item.get('fallback_thumbnail_rotation', 0) or 0) % 360
                         break
 
-            # 2. Se não está em cache, gerar a partir do caminho físico local (suportando arquivos movidos na fila)
-            if not self._inspection_only and (not cached or not os.path.exists(cached)):
-                local_path = file_item.get('physical_path') or file_item.get('orig_path') or file_item.get('path')
-                if local_path and os.path.exists(local_path):
-                    cached = ThumbnailManager.generate_local_thumbnail(file_item, size=(300, 300))
-
             if cached and os.path.exists(cached):
                 pixmap = QPixmap(cached)
                 if not pixmap.isNull():
@@ -610,8 +623,63 @@ class FileDetailsPanel(QFrame):
                         Qt.AspectRatioMode.KeepAspectRatio,
                         Qt.TransformationMode.SmoothTransformation
                     ))
+                    return
+
+            # 2. Nunca gerar sincronamente na thread da interface (evita congelar a janela e
+            #    respeita arquivos somente-online via serviço priorizado em segundo plano).
+            if not self._inspection_only:
+                parent_app = getattr(self, 'parent_app', None)
+                if parent_app is not None and hasattr(parent_app, 'request_priority_thumbnail'):
+                    thumb_svc = getattr(parent_app, 'thumbnail_service', None)
+                    last_neg = (
+                        thumb_svc.get_last_negative_status(file_item)
+                        if thumb_svc is not None
+                        else None
+                    )
+                    if last_neg == 'unavailable_online_only':
+                        self._show_manual_download_button_if_applicable(file_item)
+                    else:
+                        parent_app.request_priority_thumbnail(file_item)
         except Exception:
             pass
+
+    def _show_manual_download_button_if_applicable(self, file_item):
+        if not file_item or self._inspection_only or not hasattr(self, 'btn_download_thumb'):
+            return
+        local_path = file_item.get('physical_path') or file_item.get('orig_path') or file_item.get('path')
+        if local_path:
+            self.btn_download_thumb.setText("⬇️ Baixar original e gerar miniatura")
+            self.btn_download_thumb.setEnabled(True)
+            self.btn_download_thumb.setVisible(True)
+
+    def notify_thumbnail_status(self, file_key: str, status: str):
+        curr = getattr(self, 'current_file_item', None)
+        if not curr or getattr(self, '_is_batch_mode', False):
+            return
+        curr_keys = {
+            str(v) for v in (curr.get('id'), curr.get('file_id'), curr.get('path')) if v
+        }
+        if str(file_key) not in curr_keys:
+            return
+        if status in ('cached', 'generated_local', 'downloaded_cloud'):
+            if ThumbnailCache.is_thumbnail_cached(curr):
+                self._load_thumbnail(curr)
+        elif status == 'unavailable_online_only':
+            self._show_manual_download_button_if_applicable(curr)
+        elif status == 'failed' and hasattr(self, 'btn_download_thumb') and self.btn_download_thumb.isVisible():
+            self.btn_download_thumb.setText("⬇️ Tentar novamente (baixar original)")
+            self.btn_download_thumb.setEnabled(True)
+
+    def _force_download_thumbnail_action(self):
+        curr = getattr(self, 'current_file_item', None)
+        parent_app = getattr(self, 'parent_app', None)
+        if not curr or self._inspection_only or parent_app is None:
+            return
+        if not hasattr(parent_app, 'request_priority_thumbnail'):
+            return
+        self.btn_download_thumb.setEnabled(False)
+        self.btn_download_thumb.setText("⏳ Baixando e gerando miniatura...")
+        parent_app.request_priority_thumbnail(curr, force_download_original=True)
 
     def _refresh_suggestions_view(self):
         if getattr(self, '_is_batch_mode', False) and getattr(self, 'current_files_list', None):

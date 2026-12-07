@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import ctypes
 import os
 import ntpath
 import stat
+import sys
 from datetime import datetime
 from functools import lru_cache
 from PIL import Image, ExifTags
@@ -14,7 +16,131 @@ PHOTO_EXIF_EXTENSIONS = {
     '.heic', '.heif', '.arw', '.cr2', '.nef', '.dng', '.raf', '.orf', '.srw', '.pef',
 }
 
+FILE_ATTRIBUTE_OFFLINE = 0x1000
+FILE_ATTRIBUTE_RECALL_ON_OPEN = 0x40000
+FILE_ATTRIBUTE_PINNED = 0x80000
+FILE_ATTRIBUTE_UNPINNED = 0x100000
+FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS = 0x400000
+_UNAVAILABLE_ATTR_MASK = (
+    FILE_ATTRIBUTE_OFFLINE
+    | FILE_ATTRIBUTE_RECALL_ON_OPEN
+    | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+)
+_VIRTUAL_VOLUME_LABEL_TOKENS = ('google drive', 'googledrive')
+_VIRTUAL_VOLUME_DRIVER_TOKENS = ('googledrive', 'drivefs', 'dokan', 'winfsp', 'cbfs')
+
 _HEIF_REGISTERED = False
+
+
+@lru_cache(maxsize=64)
+def inspect_drive_volume(drive_letter: str) -> tuple[bool, str, str, str]:
+    """Retorna (ok, volume_label, fs_name, dos_device) para uma letra no Windows, sem abrir arquivos."""
+    drv = (drive_letter or '').strip().rstrip('\\/').upper()
+    if sys.platform != 'win32' or len(drv) != 2 or drv[1] != ':':
+        return False, '', '', ''
+    try:
+        k32 = ctypes.windll.kernel32
+        vol = ctypes.create_unicode_buffer(261)
+        fs = ctypes.create_unicode_buffer(261)
+        ok_vol = bool(k32.GetVolumeInformationW(drv + '\\', vol, 261, None, None, None, fs, 261))
+        label = vol.value if ok_vol else ''
+        fs_name = fs.value if ok_vol else ''
+        dos = ctypes.create_unicode_buffer(1024)
+        n = k32.QueryDosDeviceW(drv, dos, 1024)
+        dos_dev = dos.value if n else ''
+        identified = bool((ok_vol and fs_name) or dos_dev)
+        return identified, label, fs_name, dos_dev
+    except Exception:
+        return False, '', '', ''
+
+
+def is_google_drive_virtual_volume(drive_letter: str) -> bool:
+    """Detecta volumes virtuais de stream do Google Drive Desktop (ex.: G:, L:, O:)."""
+    drv = (drive_letter or '').strip().rstrip('\\/').upper()
+    if not drv:
+        return False
+    if drv == 'O:':
+        return True
+    identified, label, fs_name, dos_dev = inspect_drive_volume(drv)
+    if not identified:
+        return False
+    label_low = (label or '').casefold()
+    driver_low = f'{fs_name or ""} {dos_dev or ""}'.casefold()
+    if any(tok in label_low for tok in _VIRTUAL_VOLUME_LABEL_TOKENS):
+        return True
+    if any(tok in driver_low for tok in _VIRTUAL_VOLUME_DRIVER_TOKENS):
+        return True
+    return False
+
+
+def _compressed_disk_size_windows(file_path: str) -> int | None:
+    if sys.platform != 'win32':
+        return None
+    try:
+        k32 = ctypes.windll.kernel32
+        high = ctypes.c_ulong(0)
+        low = k32.GetCompressedFileSizeW(str(file_path), ctypes.byref(high))
+        if low == 0xFFFFFFFF and ctypes.GetLastError() != 0:
+            return None
+        return (int(high.value) << 32) + int(low)
+    except Exception:
+        return None
+
+
+def classify_media_residency(file_path: str | None) -> tuple[str, str]:
+    """Classifica residencia local sem abrir nem hidratar placeholders do Windows.
+
+    Retorna ``(state, reason)``, distinguindo explicitamente:
+      - ``'resident'``     : arquivo regular confirmado localmente em volume nao-virtual (ou PINNED).
+      - ``'non_resident'`` : placeholder somente-online ou volume virtual do Google Drive Desktop.
+      - ``'unknown'``      : nao foi possivel confirmar residencia (ex.: falha na consulta de volume).
+    """
+    if not file_path:
+        return 'unknown', 'empty_path'
+    if str(file_path).startswith('\\\\'):
+        return 'unknown', 'unc_network_path'
+    drive_letter = ntpath.splitdrive(file_path)[0].upper()
+    if drive_letter == 'O:':
+        return 'non_resident', 'virtual_drive_O'
+    try:
+        info = os.stat(file_path)
+    except OSError:
+        return 'unknown', 'stat_failed'
+    if not stat.S_ISREG(info.st_mode):
+        return 'unknown', 'not_regular_file'
+
+    attrs = int(getattr(info, 'st_file_attributes', 0) or 0)
+    if attrs & _UNAVAILABLE_ATTR_MASK:
+        return 'non_resident', 'online_only_attr'
+
+    if (attrs & FILE_ATTRIBUTE_UNPINNED) and info.st_size > 0:
+        disk_size = _compressed_disk_size_windows(file_path)
+        if disk_size is None:
+            return 'unknown', 'unpinned_disk_size_unknown'
+        if disk_size == 0:
+            return 'non_resident', 'unpinned_zero_disk_footprint'
+
+    if sys.platform == 'win32' and drive_letter:
+        identified, label, fs_name, dos_dev = inspect_drive_volume(drive_letter)
+        if not identified:
+            # Fail-closed: se nao conseguimos identificar o volume no Windows, nunca assumir residente!
+            return 'unknown', 'volume_inspection_failed'
+        label_low = (label or '').casefold()
+        driver_low = f'{fs_name or ""} {dos_dev or ""}'.casefold()
+        is_virtual = (
+            any(tok in label_low for tok in _VIRTUAL_VOLUME_LABEL_TOKENS)
+            or any(tok in driver_low for tok in _VIRTUAL_VOLUME_DRIVER_TOKENS)
+        )
+        if is_virtual and not (attrs & FILE_ATTRIBUTE_PINNED):
+            return 'non_resident', 'google_drive_virtual_volume'
+
+    return 'resident', 'resident'
+
+
+def inspect_media_residency(file_path: str | None) -> tuple[bool, str]:
+    """Compatibilidade: retorna ``(is_confirmed_resident, reason)`` (fail-closed em 'unknown')."""
+    state, reason = classify_media_residency(file_path)
+    return (state == 'resident'), reason
 
 
 def media_is_resident(file_path: str | None) -> bool:
@@ -22,15 +148,8 @@ def media_is_resident(file_path: str | None) -> bool:
 
     Deve ser chamado fora da thread da interface: até stat pode aguardar rede.
     """
-    if not file_path or ntpath.splitdrive(file_path)[0].upper() == 'O:':
-        return False
-    try:
-        info = os.stat(file_path)
-        # OFFLINE, RECALL_ON_OPEN, RECALL_ON_DATA_ACCESS.
-        unavailable = 0x1000 | 0x40000 | 0x400000
-        return stat.S_ISREG(info.st_mode) and not (getattr(info, 'st_file_attributes', 0) & unavailable)
-    except OSError:
-        return False
+    resident, _reason = inspect_media_residency(file_path)
+    return resident
 
 
 def _ensure_heif_registered():

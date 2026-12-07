@@ -78,6 +78,8 @@ class DriveFileGalleryApp(QMainWindow):
                 "Nenhuma pasta local configurada para reindexação.", 5000)
 
     def check_drive_updates_available(self):
+        if getattr(self, '_closing', False):
+            return
         if not self.is_authenticated or not self.service:
             return
         if self.drive_sync_running or (self.inc_sync_thread and self.inc_sync_thread.isRunning()):
@@ -151,6 +153,8 @@ class DriveFileGalleryApp(QMainWindow):
         dlg.exec()
 
     def _start_path_reconciliation(self):
+        if getattr(self, '_closing', False):
+            return
         if self.maintenance_running or self.queue_execution_running or self.drive_sync_running:
             QMessageBox.information(
                 self, "Operação em andamento",
@@ -230,6 +234,82 @@ class DriveFileGalleryApp(QMainWindow):
         progress.show()
         self.reconcile_thread.start()
 
+    def _start_exif_cache_backfill(self):
+        if getattr(self, '_closing', False):
+            return
+        if self.maintenance_running or self.queue_execution_running or self.drive_sync_running:
+            QMessageBox.information(
+                self, "Operação em andamento",
+                "Aguarde a operação atual terminar antes de indexar as datas EXIF."
+            )
+            return
+        try:
+            if self.exif_cache_thread and self.exif_cache_thread.isRunning():
+                return
+        except RuntimeError:
+            pass
+
+        from src.services.exif_cache_worker import ExifCacheWorker
+        from PyQt6.QtWidgets import QProgressDialog
+
+        self.maintenance_running = True
+        progress = QProgressDialog(
+            "Preparando leitura de cabeçalhos EXIF (Date Taken)...", "Cancelar", 0, 100, self
+        )
+        progress.setWindowTitle("Indexar Datas EXIF (Date Taken)")
+        progress.setWindowModality(Qt.WindowModality.WindowModal)
+        progress.setMinimumDuration(0)
+        progress.setAutoClose(True)
+        progress.setFixedSize(460, 145)
+        progress.setValue(0)
+
+        self.exif_cache_thread = QThread(self)
+        self.exif_cache_worker = ExifCacheWorker(self.indexer.db_name)
+        self.exif_cache_worker.moveToThread(self.exif_cache_thread)
+
+        def on_prog(pct, msg):
+            progress.setValue(max(0, min(100, pct)))
+            progress.setLabelText(msg)
+
+        def cleanup():
+            self.maintenance_running = False
+            if self.exif_cache_thread:
+                self.exif_cache_thread.quit()
+                self.exif_cache_thread.wait(2000)
+                self.exif_cache_thread.deleteLater()
+                self.exif_cache_thread = None
+            if self.exif_cache_worker:
+                self.exif_cache_worker.deleteLater()
+                self.exif_cache_worker = None
+
+        def on_done(summary):
+            progress.close()
+            cleanup()
+            self._force_refresh_after_sync()
+            status_prefix = "Indexação EXIF cancelada" if summary.get('cancelled') else "Indexação EXIF concluída"
+            msg = (
+                f"{status_prefix} em {summary.get('elapsed_s', 0):.1f}s!\n\n"
+                f"• Fotos analisadas: {summary.get('scanned', 0):,}\n"
+                f"• Com EXIF Date Taken salvo: {summary.get('updated_with_exif', 0):,}\n"
+                f"• Sem EXIF (fallback para data do arquivo): {summary.get('checked_no_exif', 0):,}\n"
+                f"• Somente-online ignorados com segurança: {summary.get('skipped_online_only', 0):,}"
+            )
+            QMessageBox.information(self, "Datas EXIF (Date Taken)", msg)
+            self.status_bar.showMessage(f"✅ {status_prefix}.", 5000)
+
+        def on_err(err_msg):
+            progress.close()
+            cleanup()
+            QMessageBox.warning(self, "Aviso", f"Indexação EXIF interrompida: {err_msg}")
+
+        progress.canceled.connect(self.exif_cache_worker.cancel)
+        self.exif_cache_worker.progress_update.connect(on_prog)
+        self.exif_cache_worker.finished.connect(on_done)
+        self.exif_cache_worker.failed.connect(on_err)
+        self.exif_cache_thread.started.connect(self.exif_cache_worker.run)
+        progress.show()
+        self.exif_cache_thread.start()
+
     def __init__(self):
         print('DEBUG: DriveFileGalleryApp.__init__ INICIO')
         super().__init__()
@@ -302,6 +382,8 @@ class DriveFileGalleryApp(QMainWindow):
         self.local_scan_worker = None
         self.reconcile_thread = None
         self.reconcile_worker = None
+        self.exif_cache_thread = None
+        self.exif_cache_worker = None
         self.drive_check_thread = None
         self.drive_check_worker = None
         self.drive_badge_timer = QTimer(self)
@@ -327,10 +409,24 @@ class DriveFileGalleryApp(QMainWindow):
         self.catalog_backup_timer = QTimer(self)
         self.catalog_backup_timer.timeout.connect(self._backup_local_catalog)
         self.catalog_backup_timer.start(60 * 60 * 1000)
-        QTimer.singleShot(60000, self._backup_local_catalog)
+        self._initial_backup_timer = QTimer(self)
+        self._initial_backup_timer.setSingleShot(True)
+        self._initial_backup_timer.timeout.connect(self._backup_local_catalog)
+        self._initial_backup_timer.start(60000)
 
 
         self.completer_model = QStringListModel()
+
+        from src.services.thumbnail_service import ThumbnailService
+        self.thumbnail_service = ThumbnailService(
+            db_name=getattr(self.indexer, 'db_name', None),
+            config_mgr=self.config_mgr,
+            service_provider=lambda: self.service,
+            max_workers=3,
+            parent=self,
+        )
+        self.thumbnail_service.thumbnailReady.connect(self._on_thumbnail_service_ready)
+        self.config_mgr.modeChanged.connect(self._on_thumbnail_mode_or_env_changed)
 
         self._setup_ui()
         self.show()
@@ -521,6 +617,8 @@ class DriveFileGalleryApp(QMainWindow):
             self._reindex_local_files)
         self.main_bar.action_reconcile_paths.triggered.connect(
             self._start_path_reconciliation)
+        self.main_bar.action_index_exif_dates.triggered.connect(
+            self._start_exif_cache_backfill)
         self.main_bar.action_insync_suffix_repair.triggered.connect(
             self._open_insync_suffix_repair)
         self.main_bar.action_raw_tag_sync.triggered.connect(
@@ -583,6 +681,9 @@ class DriveFileGalleryApp(QMainWindow):
         self.folder_tree.filesDroppedOnFolder.connect(self.on_files_dropped_on_folder)
         self.folder_tree.compareFolderHashRequested.connect(
             lambda folder_path: self._open_hash_deduplicator(initial_folders=[folder_path])
+        )
+        self.folder_tree.prepareFolderThumbnailsRequested.connect(
+            self._open_thumbnail_prewarm
         )
 
         self._prev_move_items, self._prev_delete_items = self._staging_action_snapshots()
@@ -832,66 +933,92 @@ class DriveFileGalleryApp(QMainWindow):
 
         self._pending_thumbs = set()
 
+    def _open_thumbnail_prewarm(self, folder_path):
+        if not folder_path:
+            return
+        from src.ui.thumbnail_prewarm_dialog import ThumbnailPrewarmDialog
+        dlg = ThumbnailPrewarmDialog(
+            folder_path,
+            parent=self,
+            db_name=getattr(self.indexer, 'db_name', None),
+            thumbnail_service=getattr(self, 'thumbnail_service', None),
+            drive_service=self.service,
+        )
+        dlg.exec()
+
+    def _on_thumbnail_mode_or_env_changed(self, key, value):
+        thumb_svc = getattr(self, 'thumbnail_service', None)
+        if thumb_svc is None:
+            return
+        if key in ('thumbnail_mode', 'sandbox_mode'):
+            thumb_svc.db_name = getattr(getattr(self, 'indexer', None), 'db_name', thumb_svc.db_name)
+            thumb_svc.clear_negative_cache()
+            if hasattr(self, 'file_list_view') and self.file_list_view:
+                self.file_list_view.viewport().update()
+            if hasattr(self, 'details_panel') and self.details_panel and getattr(self.details_panel, 'current_file_item', None):
+                self.details_panel._load_thumbnail(self.details_panel.current_file_item)
+
+    def _on_thumbnail_service_ready(self, file_key: str, status: str, _cache_path: str):
+        try:
+            if hasattr(self, 'file_list_view') and self.file_list_view:
+                self.file_list_view.viewport().update()
+        except Exception:
+            pass
+        try:
+            if hasattr(self, 'details_panel') and self.details_panel and hasattr(self.details_panel, 'notify_thumbnail_status'):
+                self.details_panel.notify_thumbnail_status(file_key, status)
+        except Exception:
+            pass
+        if status in ('cached', 'generated_local', 'downloaded_cloud'):
+            try:
+                self.thumbnail_generated.emit(file_key)
+            except Exception:
+                pass
+
+    def request_priority_thumbnail(self, file_item, *, force_download_original: bool = False):
+        try:
+            if not file_item:
+                return
+            thumb_svc = getattr(self, 'thumbnail_service', None)
+            if thumb_svc is not None:
+                from src.services.thumbnail_service import PRIORITY_DETAILS
+                thumb_svc.request(
+                    file_item,
+                    priority=PRIORITY_DETAILS,
+                    size=(300, 300),
+                    force_download_original=force_download_original,
+                )
+        except Exception:
+            pass
+
     def handle_request_thumbnail(self, file_item):
         try:
             if not file_item:
                 return
             if ThumbnailCache.is_thumbnail_cached(file_item):
                 return
-            key = file_item.get('id') or file_item.get('path')
-            if not key or key in self._pending_thumbs:
-                return
-            self._pending_thumbs.add(key)
-
-            class _ThumbRunnable(QRunnable):
-                def __init__(self, app_ref, item, key):
-                    super().__init__()
-                    self.app_ref = app_ref
-                    self.item = item
-                    self.key = key
-
-                def run(self):
-                    try:
-                        src = (self.item.get('source') or '').lower()
-                        if src == 'local':
-                            ThumbnailManager.generate_local_thumbnail(
-                                self.item, size=(256, 256))
-                    except Exception:
-                        pass
-                    finally:
-                        try:
-                            QMetaObject.invokeMethod(
-                                self.app_ref.file_list_view.viewport(),
-                                "update",
-                                Qt.ConnectionType.QueuedConnection
-                            )
-                        except Exception:
-                            pass
-                        try:
-                            self.app_ref.thumbnail_generated.emit(self.key)
-                        except Exception:
-                            pass
-                        try:
-                            self.app_ref._pending_thumbs.discard(self.key)
-                        except Exception:
-                            pass
-
-            self.thread_pool.start(_ThumbRunnable(self, file_item, key))
+            thumb_svc = getattr(self, 'thumbnail_service', None)
+            if thumb_svc is not None:
+                from src.services.thumbnail_service import PRIORITY_GRID
+                thumb_svc.request(
+                    file_item,
+                    priority=PRIORITY_GRID,
+                    size=(256, 256),
+                )
         except Exception:
             pass
 
     def refresh_details_panel_thumbnail(self, file_key: str):
-        try:
-            curr = getattr(self.details_panel, 'current_file_item', None)
-            if not curr:
-                return
-            curr_key = curr.get('id') or curr.get('path')
-            if curr_key != file_key:
-                return
-            if ThumbnailCache.is_thumbnail_cached(curr):
-                self.details_panel.update_details(curr)
-        except Exception:
-            pass
+        curr = getattr(self.details_panel, 'current_file_item', None)
+        if not curr or getattr(self.details_panel, '_is_batch_mode', False):
+            return
+        curr_keys = {
+            str(v) for v in (curr.get('id'), curr.get('file_id'), curr.get('path')) if v
+        }
+        if str(file_key) not in curr_keys:
+            return
+        if ThumbnailCache.is_thumbnail_cached(curr):
+            self.details_panel._load_thumbnail(curr)
 
     def _populate_extension_combo(self):
         self.indexer.ensure_conn()
@@ -981,6 +1108,8 @@ class DriveFileGalleryApp(QMainWindow):
 
     def clear_thumbnail_cache(self):
         self.indexer.clear_thumbnail_cache()
+        if getattr(self, 'thumbnail_service', None) is not None:
+            self.thumbnail_service.clear_negative_cache()
         self.status_bar.showMessage("Cache de miniaturas limpo.", 5000)
         self.current_page = 0
         self.all_files_loaded = False
@@ -1035,6 +1164,8 @@ class DriveFileGalleryApp(QMainWindow):
         list_update.load_next_batch(self)
 
     def _run_incremental_sync(self, force_manual=True):
+        if getattr(self, '_closing', False):
+            return
         if not self.is_authenticated or not self.service:
             if hasattr(self, 'folder_tree') and self.folder_tree:
                 self.folder_tree._refresh_tree(show_status=False)
@@ -1197,6 +1328,8 @@ class DriveFileGalleryApp(QMainWindow):
 
     def _check_queue_confirmations(self):
         """Somente reconcilia operações já aprovadas; nunca executa pendentes."""
+        if getattr(self, '_closing', False):
+            return
         queue = self.main_bar.staging_queue
         if (self._queue_confirmation_worker or queue.busy or queue.load_error
                 or self.queue_execution_running or self.drive_sync_running or self.maintenance_running
@@ -1244,6 +1377,8 @@ class DriveFileGalleryApp(QMainWindow):
         self._run_deferred_incremental_sync()
 
     def begin_maintenance_operation(self):
+        if getattr(self, '_closing', False):
+            return False
         if self.queue_execution_running or self.drive_sync_running or self.maintenance_running:
             QMessageBox.warning(
                 self, 'Operacao em andamento',
@@ -1265,17 +1400,114 @@ class DriveFileGalleryApp(QMainWindow):
             self.main_bar.staging_queue.busy = True
         return True
 
+    def _all_background_shutdown_done(self) -> bool:
+        if (getattr(self, 'drive_sync_running', False)
+                or getattr(self, 'queue_execution_running', False)
+                or getattr(self, 'maintenance_running', False)):
+            return False
+        queue = getattr(getattr(self, 'main_bar', None), 'staging_queue', None)
+        write_workers = (
+            getattr(queue, '_autosave_worker', None),
+            getattr(self, 'catalog_backup_worker', None),
+            getattr(getattr(self, 'details_panel', None), '_batch_worker', None),
+            getattr(self, '_queue_confirmation_worker', None),
+            getattr(self, 'inc_sync_thread', None),
+            getattr(self, 'local_scan_thread', None),
+            getattr(self, 'reconcile_thread', None),
+            getattr(self, 'exif_cache_thread', None),
+        )
+        for ww in write_workers:
+            if ww is not None:
+                try:
+                    if ww.isRunning():
+                        return False
+                except RuntimeError:
+                    pass
+        thumb_svc = getattr(self, 'thumbnail_service', None)
+        if thumb_svc is not None:
+            try:
+                if not thumb_svc.is_stopped():
+                    return False
+            except Exception:
+                pass
+        folder_tree = getattr(self, 'folder_tree', None)
+        if folder_tree is not None and hasattr(folder_tree, 'is_background_scan_running'):
+            try:
+                if folder_tree.is_background_scan_running():
+                    return False
+            except Exception:
+                pass
+        return True
+
+    def _poll_shutdown_completion(self):
+        if self._all_background_shutdown_done():
+            timer = getattr(self, '_shutdown_poll_timer', None)
+            if timer is not None:
+                try:
+                    timer.stop()
+                except Exception:
+                    pass
+            self._shutdown_ready = True
+            self.close()
+
     def closeEvent(self, event):
+        if getattr(self, '_shutdown_ready', False):
+            timer = getattr(self, '_shutdown_poll_timer', None)
+            if timer is not None:
+                try:
+                    timer.stop()
+                except Exception:
+                    pass
+            super().closeEvent(event)
+            return
+
+        if getattr(self, '_closing', False):
+            # Ja esta no estado explicito "Encerrando...": aguardar conclusao automatica.
+            event.ignore()
+            return
+
+        # Fase 1 (recusavel): operacoes criticas, sincronizacoes/varreduras ativas e conferencia de pasta no SQLite.
+        # Nenhum servico de miniaturas, arvore ou autosave e desligado antes desta fase passar.
         worker = getattr(getattr(self, 'details_panel', None), '_batch_worker', None)
         queue = getattr(getattr(self, 'main_bar', None), 'staging_queue', None)
         autosave = getattr(queue, '_autosave_worker', None)
-        if ((worker is not None and worker.isRunning())
-                or (autosave is not None and autosave.isRunning())
-                or self.queue_execution_running or self.maintenance_running):
-            QMessageBox.information(self, 'Operação em andamento',
-                'Aguarde a gravação/execução terminar. Para interromper a preparação de tags, use Cancelar preparação na barra inferior.')
+        backup_worker = getattr(self, 'catalog_backup_worker', None)
+        confirm_worker = getattr(self, '_queue_confirmation_worker', None)
+        inc_sync = getattr(self, 'inc_sync_thread', None)
+        local_scan = getattr(self, 'local_scan_thread', None)
+        reconcile = getattr(self, 'reconcile_thread', None)
+        exif_cache = getattr(self, 'exif_cache_thread', None)
+        active_write_worker = False
+        for ww in (
+            worker,
+            autosave,
+            backup_worker,
+            confirm_worker,
+            inc_sync,
+            local_scan,
+            reconcile,
+            exif_cache,
+        ):
+            if ww is not None:
+                try:
+                    if ww.isRunning():
+                        active_write_worker = True
+                        break
+                except RuntimeError:
+                    pass
+        if (active_write_worker
+                or getattr(self, 'drive_sync_running', False)
+                or getattr(self, 'queue_execution_running', False)
+                or getattr(self, 'maintenance_running', False)):
+            QMessageBox.information(
+                self,
+                'Operação em andamento',
+                'Aguarde a gravação, sincronização ou varredura terminar antes de fechar. '
+                'Para interromper a preparação de tags, use Cancelar preparação na barra inferior.',
+            )
             event.ignore()
             return
+
         self._closing = True
         self._folder_sync_pending_request = None
         sync_workers = []
@@ -1306,9 +1538,91 @@ class DriveFileGalleryApp(QMainWindow):
             )
             event.ignore()
             return
-        super().closeEvent(event)
+
+        # Fase 2 (encerramento controlado): suspende autosave/timers/adiados antes de drenar workers.
+        # Nunca devolve a janela aberta com servicos desligados nem abandona gravacoes em andamento.
+        self._shutdown_ready = False
+        self.full_sync_deferred = False
+        self.incremental_sync_deferred = False
+        self.incremental_sync_deferred_manual = False
+        if queue is not None and hasattr(queue, 'suspend_autosave'):
+            try:
+                queue.suspend_autosave()
+            except Exception:
+                pass
+        for timer_attr in (
+            '_initial_backup_timer',
+            'incremental_sync_timer',
+            'drive_badge_timer',
+            'catalog_backup_timer',
+            'queue_confirmation_timer',
+            'token_check_timer',
+            'search_timer',
+            'suggestion_timer',
+        ):
+            t_obj = getattr(self, timer_attr, None)
+            if t_obj is not None:
+                try:
+                    t_obj.stop()
+                except Exception:
+                    pass
+
+        thumb_svc = getattr(self, 'thumbnail_service', None)
+        if thumb_svc is not None:
+            try:
+                thumb_svc.request_shutdown()
+            except Exception:
+                pass
+
+        folder_tree = getattr(self, 'folder_tree', None)
+        if folder_tree is not None and hasattr(folder_tree, 'request_stop_background_scan'):
+            try:
+                folder_tree.request_stop_background_scan()
+            except Exception:
+                pass
+
+        # Breve espera (~50ms) para fechamento imediato quando os workers estao ociosos.
+        if thumb_svc is not None:
+            try:
+                thumb_svc.shutdown(timeout=0.05)
+            except Exception:
+                pass
+        if folder_tree is not None and hasattr(folder_tree, 'stop_background_scan'):
+            try:
+                folder_tree.stop_background_scan(timeout=0.05)
+            except Exception:
+                pass
+
+        if DriveFileGalleryApp._all_background_shutdown_done(self):
+            self._shutdown_ready = True
+            super().closeEvent(event)
+            return
+
+        # Algum worker auxiliar ainda esta finalizando: entrar em estado explicito "Encerrando..."
+        # sem travar a interface e concluir o fechamento automaticamente assim que terminar.
+        try:
+            if hasattr(self, 'status_bar') and self.status_bar:
+                self.status_bar.showMessage(
+                    '⏳ Encerrando… aguardando finalização segura dos serviços em segundo plano...',
+                    0,
+                )
+            title = self.windowTitle() or 'VoxImago'
+            if 'Encerrando' not in title:
+                self.setWindowTitle(f'{title} — Encerrando...')
+            self.setEnabled(False)
+        except Exception:
+            pass
+
+        if getattr(self, '_shutdown_poll_timer', None) is None:
+            self._shutdown_poll_timer = QTimer(self)
+            self._shutdown_poll_timer.setInterval(50)
+            self._shutdown_poll_timer.timeout.connect(self._poll_shutdown_completion)
+        self._shutdown_poll_timer.start()
+        event.ignore()
 
     def _backup_local_catalog(self):
+        if getattr(self, '_closing', False):
+            return
         if (self.catalog_backup_worker is not None or self.maintenance_running
                 or self.queue_execution_running or self.drive_sync_running):
             return
@@ -1341,6 +1655,11 @@ class DriveFileGalleryApp(QMainWindow):
         self._run_deferred_incremental_sync()
 
     def _run_deferred_incremental_sync(self):
+        if getattr(self, '_closing', False):
+            self.full_sync_deferred = False
+            self.incremental_sync_deferred = False
+            self.incremental_sync_deferred_manual = False
+            return
         if self.full_sync_deferred:
             self.full_sync_deferred = False
             QTimer.singleShot(300, self._start_drive_sync)
@@ -1539,6 +1858,8 @@ class DriveFileGalleryApp(QMainWindow):
             list_update.load_next_batch(self)
 
     def _start_local_scan(self, paths_to_scan):
+        if getattr(self, '_closing', False):
+            return
         if self.maintenance_running or self.queue_execution_running:
             QMessageBox.information(self, 'Operação em andamento',
                 'Aguarde a preparação ou execução da fila terminar antes de iniciar a varredura.')
@@ -1717,6 +2038,8 @@ class DriveFileGalleryApp(QMainWindow):
         self.status_bar.showMessage(
             "Login bem-sucedido.", 5000)
         self.service = service
+        if getattr(self, 'thumbnail_service', None) is not None:
+            self.thumbnail_service.clear_negative_cache()
         self.update_ui_for_auth_state(True)
 
         self.main_bar.update_profile(service)
@@ -1751,6 +2074,8 @@ class DriveFileGalleryApp(QMainWindow):
                 self.auth_worker.remove_token()
             self.status_bar.showMessage("Logout bem-sucedido.", 5000)
             self.service = None
+            if getattr(self, 'thumbnail_service', None) is not None:
+                self.thumbnail_service.clear_negative_cache()
             self.indexer.clear_source('drive')
             self.update_ui_for_auth_state(False)
 
@@ -1768,6 +2093,8 @@ class DriveFileGalleryApp(QMainWindow):
             QMessageBox.warning(self, "Erro", f"Falha ao fazer logout: {e}")
 
     def _start_drive_sync(self):
+        if getattr(self, '_closing', False):
+            return
         print("🔄 _start_drive_sync chamado pelo usuário")
 
         try:

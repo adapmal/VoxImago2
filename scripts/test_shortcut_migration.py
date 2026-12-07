@@ -809,6 +809,80 @@ class MigrationDialogTests(unittest.TestCase):
         self.assertEqual([], res_ok['errors'])
         self.assertEqual(2, res_ok['completed'])
 
+    def test_windows_incompatible_folder_and_file_names_are_sanitized_in_preview_and_execute(self):
+        from src.services.name_safety import safe_windows_name, sanitize_windows_name
+        # Casos de borda diretos
+        self.assertEqual(
+            'ok     Sacramentos Guadalupe - 31-10-2021',
+            sanitize_windows_name('ok     Sacramentos Guadalupe - 31/10/2021', is_file=False),
+        )
+        self.assertEqual('CON_', sanitize_windows_name('  CON.  ', is_file=False))
+        self.assertEqual('NUL_.jpg', sanitize_windows_name('NUL.jpg', is_file=True))
+        # Regressões: nome reservado com múltiplos pontos e nome longo com espaços/pontos após extensão
+        self.assertEqual('NUL_.foto.jpg', sanitize_windows_name('NUL.foto.jpg', is_file=True))
+        self.assertEqual('CON_.sub.jpeg', sanitize_windows_name('CON.sub.jpeg  ', is_file=True))
+        long_trailing = sanitize_windows_name('a' * 260 + '.jpg  ', is_file=True)
+        self.assertTrue(safe_windows_name(long_trailing))
+        self.assertTrue(long_trailing.endswith('.jpg'))
+        self.assertEqual(240, len(long_trailing))
+        long_dot = sanitize_windows_name('b' * 260 + '.jpg.', is_file=True)
+        self.assertTrue(safe_windows_name(long_dot))
+        self.assertTrue(long_dot.endswith('.jpg'))
+        self.assertTrue(safe_windows_name(sanitize_windows_name('a' * 260 + '.jpeg', is_file=True)))
+        self.assertTrue(sanitize_windows_name('a' * 260 + '.jpeg', is_file=True).endswith('.jpeg'))
+
+        # Subpasta com '/' + colisão após sanitização + arquivos problemáticos (':', '?', NUL.foto.jpg, longo com espaço)
+        self.fx.drive.folder('slash_dir', 'ok     Sacramentos Guadalupe - 31/10/2021', 'source', None)
+        self.fx.drive.folder('dash_dir', 'ok     Sacramentos Guadalupe - 31-10-2021', 'source', None)
+        self.fx.drive.photo('slash_photo', 'foto 10:30?.jpg', 'slash_dir', md5='11' * 16)
+        self.fx.drive.photo('nul_multi', 'NUL.foto.jpg', 'slash_dir', md5='33' * 16)
+        self.fx.drive.photo('long_space', 'x' * 255 + '.jpg  ', 'slash_dir', md5='44' * 16)
+        self.fx.drive.photo('dash_photo', 'normal.jpg', 'dash_dir', md5='22' * 16)
+
+        plan = self.fx.scan()
+        self.assertEqual(1, plan['sanitized_folders'])
+        self.assertEqual(3, plan['sanitized_files'])
+
+        by_fid = {f['meta']['id']: f for f in plan['folders']}
+        slash_planned = by_fid['slash_dir']['planned_name']
+        dash_planned = by_fid['dash_dir']['planned_name']
+        self.assertTrue(safe_windows_name(slash_planned))
+        self.assertTrue(safe_windows_name(dash_planned))
+        self.assertNotEqual(slash_planned.casefold(), dash_planned.casefold())
+
+        by_item = {r['source']['id']: r for r in plan['items']}
+        self.assertEqual('foto 10-30-.jpg', by_item['slash_photo']['destination_name'])
+        self.assertEqual('NUL_.foto.jpg', by_item['nul_multi']['destination_name'])
+        self.assertTrue(by_item['long_space']['destination_name'].endswith('.jpg'))
+        self.assertTrue(safe_windows_name(by_item['long_space']['destination_name']))
+        self.assertEqual('', by_item['slash_photo']['error'])
+        self.assertEqual('', by_item['nul_multi']['error'])
+        self.assertEqual('', by_item['long_space']['error'])
+
+        # UI exibe o aviso de nomes ajustados no status
+        self.dialog._set_plan(plan)
+        self.assertIn('Nome ajustado para Windows no destino', self.dialog.status.text())
+
+        # Execução move com nome sanitizado no Banco e preserva o nome original no Meu Drive + atalho
+        res = self.fx.execute(plan, ['slash_photo', 'nul_multi', 'long_space', 'dash_photo'])
+        self.assertEqual([], res['errors'])
+        self.assertEqual(4, res['imported'])
+        self.assertEqual('ok     Sacramentos Guadalupe - 31/10/2021', self.fx.drive.items['slash_dir']['name'])
+        self.assertEqual('foto 10-30-.jpg', self.fx.drive.items['slash_photo']['name'])
+        self.assertEqual('NUL_.foto.jpg', self.fx.drive.items['nul_multi']['name'])
+        self.assertTrue(self.fx.drive.items['long_space']['name'].endswith('.jpg'))
+        self.assertEqual('bank', self.fx.drive.items['slash_photo']['driveId'])
+        shortcuts = {
+            v['shortcutDetails']['targetId']: v['name']
+            for v in self.fx.drive.items.values()
+            if v.get('mimeType') == 'application/vnd.google-apps.shortcut'
+            and v.get('parents') == ['slash_dir']
+        }
+        self.assertEqual(3, len(shortcuts))
+        self.assertEqual('foto 10:30?.jpg', shortcuts['slash_photo'])
+        self.assertEqual('NUL.foto.jpg', shortcuts['nul_multi'])
+        self.assertEqual('x' * 255 + '.jpg  ', shortcuts['long_space'])
+
 
 if __name__ == '__main__':
     unittest.main()

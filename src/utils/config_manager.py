@@ -28,7 +28,8 @@ DEFAULT_SETTINGS = {
     'sheets_vocab_url': 'https://docs.google.com/spreadsheets/d/1_etBf2z9sqmdR74j4ADso47XYGgYQXljdjtBo3X74Jw/export?format=csv',
     'sheets_doc_url': 'https://docs.google.com/document/d/1huecd2o-vcoapmPcjguQwjsQAMnaAbxYw4qSXmgOo0Y/export?format=txt',
     'last_selected_folder': '',
-    'current_sort': 'created_desc'
+    'current_sort': 'created_desc',
+    'thumbnail_mode': 'auto',
 }
 
 

@@ -174,13 +174,23 @@ class ShortcutMigrationDialog(QDialog):
         self._render()
         counts = {a: sum(r['action'] == a and not r.get('error') for r in plan['items']) for a in ('import', 'duplicate')}
         errors = sum(r.get('state') == 'error' for r in plan['items'])
+        san_f = int(plan.get('sanitized_folders') or 0)
+        san_i = int(plan.get('sanitized_files') or 0)
+        san_note = ''
+        if san_f or san_i:
+            parts = []
+            if san_f:
+                parts.append(f'{san_f:,} pasta(s)')
+            if san_i:
+                parts.append(f'{san_i:,} arquivo(s)')
+            san_note = f' | Nome ajustado para Windows no destino: {", ".join(parts)}.'
         extra = (
             f' | {errors:,} com falha/revisão (desmarcados — use "Marcar elegíveis" ou marque na tabela para retomar).'
             if errors else ' Revisão e progresso salvos localmente.'
         )
         self.status.setText(f'{len(plan["items"]):,} arquivos; {counts["import"]:,} para incorporar; '
                             f'{counts["duplicate"]:,} duplicatas; {plan["skipped_shortcuts"]:,} atalhos ignorados.'
-                            + extra)
+                            + san_note + extra)
 
     def _render(self):
         rows = self.plan['items'] if self.plan else []

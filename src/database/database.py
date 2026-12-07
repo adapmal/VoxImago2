@@ -23,6 +23,13 @@ from src.database.snapshot import (
     publish_generation,
     sqlite_is_healthy,
 )
+from src.utils.date_sorting import (
+    NO_DATE_SENTINEL,
+    backfill_folder_year_and_sort_date,
+    compute_sort_date,
+    ensure_date_sort_columns_and_indexes,
+    extract_root_year_from_path,
+)
 
 THUMBNAIL_CACHE_DIR = "thumbnail_cache"
 
@@ -191,10 +198,20 @@ class FileIndexer:
                         "DELETE FROM files WHERE file_id=?",
                         [(x,) for x in dups_to_delete],
                     )
+                    # FTS nao indexa file_id: DELETE por linha varre a tabela
+                    # inteira a cada item (O(n^2)). Apagar em lote, uma varredura.
+                    self.cursor.execute(
+                        "CREATE TEMP TABLE IF NOT EXISTS _dup_ids(file_id TEXT PRIMARY KEY)"
+                    )
+                    self.cursor.execute("DELETE FROM _dup_ids")
                     self.cursor.executemany(
-                        "DELETE FROM search_index WHERE file_id=?",
+                        "INSERT OR IGNORE INTO _dup_ids(file_id) VALUES (?)",
                         [(x,) for x in dups_to_delete],
                     )
+                    self.cursor.execute(
+                        "DELETE FROM search_index WHERE file_id IN (SELECT file_id FROM _dup_ids)"
+                    )
+                    self.cursor.execute("DELETE FROM _dup_ids")
                 if updates:
                     self.cursor.executemany(
                         "UPDATE files SET file_id=?, path=?, parentId=? WHERE file_id=?",
@@ -370,7 +387,11 @@ class FileIndexer:
                 parentId TEXT,
                 webContentLink TEXT,
                 starred INTEGER DEFAULT 0,
-                thumbnailRotation INTEGER DEFAULT 0
+                thumbnailRotation INTEGER DEFAULT 0,
+                folder_year INTEGER NOT NULL DEFAULT 0,
+                exif_date_taken INTEGER,
+                sort_date INTEGER NOT NULL DEFAULT -62135596800,
+                exif_checked_mtime INTEGER
             )
         ''')
 
@@ -436,8 +457,24 @@ class FileIndexer:
                 self.cursor.execute(
                     "ALTER TABLE files ADD COLUMN thumbnailRotation INTEGER DEFAULT 0")
 
+            added_date_sort = ensure_date_sort_columns_and_indexes(self.cursor)
             self.cursor.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
             self.conn.commit()
+            needs_backfill = added_date_sort
+            if not needs_backfill:
+                unpop = self.cursor.execute(
+                    f"SELECT 1 FROM files WHERE sort_date = {NO_DATE_SENTINEL} "
+                    "AND (exif_date_taken IS NOT NULL OR modifiedTime > 0 OR createdTime > 0) LIMIT 1"
+                ).fetchone()
+                needs_backfill = bool(unpop)
+            if needs_backfill:
+                updated_rows = backfill_folder_year_and_sort_date(
+                    self.conn, only_unpopulated=not added_date_sort
+                )
+                logging.info(
+                    "Colunas de ordenação por data preenchidas para %d registro(s).",
+                    updated_rows,
+                )
             logging.info("Migracao de colunas concluida.")
 
         except Exception as e:
@@ -487,12 +524,13 @@ class FileIndexer:
                     try:
                         self.cursor.execute(
                             f"SELECT file_id, description, webContentLink, "
-                            f"thumbnailRotation, starred FROM files "
+                            f"thumbnailRotation, starred, exif_date_taken, "
+                            f"exif_checked_mtime FROM files "
                             f"WHERE file_id IN ({placeholders})",
                             [fid for (fid,) in file_ids]
                         )
                         existing_state = {
-                            row[0]: (row[1], row[2], row[3], row[4])
+                            row[0]: (row[1], row[2], row[3], row[4], row[5], row[6])
                             for row in self.cursor.fetchall()
                         }
                     except Exception:
@@ -549,7 +587,7 @@ class FileIndexer:
 
                     effective_descs_by_fid[fid] = effective_desc or ''
 
-                    previous_state = existing_state.get(fid) or ('', '', 0, 0)
+                    previous_state = existing_state.get(fid) or ('', '', 0, 0, None, None)
                     incoming_rotation = item.get('thumbnailRotation')
                     effective_rotation = (
                         int(previous_state[2] or 0)
@@ -558,6 +596,31 @@ class FileIndexer:
                     )
                     effective_starred = int(
                         item.get('starred', previous_state[3] or 0) or 0
+                    )
+                    incoming_exif = item.get('exif_date_taken')
+                    effective_exif = (
+                        previous_state[4]
+                        if incoming_exif is None
+                        else incoming_exif
+                    )
+                    incoming_checked = item.get('exif_checked_mtime')
+                    effective_checked = (
+                        previous_state[5]
+                        if incoming_checked is None
+                        else incoming_checked
+                    )
+                    mod_time = item.get('modifiedTime')
+                    cre_time = item.get('createdTime')
+                    incoming_fy = item.get('folder_year')
+                    if incoming_fy is not None:
+                        try:
+                            effective_fy = int(incoming_fy)
+                        except (TypeError, ValueError):
+                            effective_fy = extract_root_year_from_path(raw_path)
+                    else:
+                        effective_fy = extract_root_year_from_path(raw_path)
+                    effective_sort_date = compute_sort_date(
+                        effective_exif, mod_time, cre_time
                     )
 
                     name_normalized = SearchEngine(
@@ -576,14 +639,18 @@ class FileIndexer:
                         item.get('thumbnailLink'),
                         item.get('thumbnailPath'),
                         size_val,
-                        item.get('modifiedTime'),
-                        item.get('createdTime'),
+                        mod_time,
+                        cre_time,
                         item.get('parentId'),
                         effective_web_link,
                         effective_starred,
                         name_normalized,
                         name_aggressive,
                         effective_rotation,
+                        effective_fy,
+                        effective_exif,
+                        effective_sort_date,
+                        effective_checked,
                     ))
                 if data_files:
                     self.cursor.executemany(
@@ -591,8 +658,9 @@ class FileIndexer:
                         "file_id,name,path,mimeType,source,description,"
                         "thumbnailLink,thumbnailPath,size,modifiedTime,createdTime,"
                         "parentId,webContentLink,starred,name_normalized,"
-                        "name_aggressive,thumbnailRotation"
-                        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        "name_aggressive,thumbnailRotation,"
+                        "folder_year,exif_date_taken,sort_date,exif_checked_mtime"
+                        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         data_files,
                     )
 
@@ -778,6 +846,10 @@ class FileIndexer:
                 'webContentLink': row[13] if len(row) > 13 else '',
                 'thumbnailRotation': int(row[14] or 0) if len(row) > 14 else 0,
             }
+            if len(row) > 17:
+                file['folder_year'] = int(row[15] or 0)
+                file['exif_date_taken'] = row[16]
+                file['sort_date'] = row[17]
             files.append(file)
         return files
 
@@ -1019,23 +1091,46 @@ class FileIndexer:
             self.conn.rollback()
             raise
 
-    def update_description(self, file_id: str, description: str | None, thumbnailLink: str | None = None, webContentLink: str | None = None, commit: bool = False, allow_empty_override: bool = True) -> bool:
+    def update_description(
+        self,
+        file_id: str,
+        description: str | None,
+        thumbnailLink: str | None = None,
+        webContentLink: str | None = None,
+        commit: bool = False,
+        allow_empty_override: bool = True,
+        exif_date_taken: int | None = None,
+    ) -> bool:
         self.ensure_conn()
         desc = (description or '').strip()
         canon_id = to_canonical_id(file_id)
         raw_id = file_id or canon_id
 
+        if exif_date_taken is not None:
+            exif_sql = (
+                f", exif_date_taken = ?, "
+                f"sort_date = COALESCE(?, NULLIF(modifiedTime, 0), NULLIF(createdTime, 0), {NO_DATE_SENTINEL})"
+            )
+            exif_params = (exif_date_taken, exif_date_taken)
+        else:
+            exif_sql = ""
+            exif_params = ()
+
         if not allow_empty_override and not desc:
             # Não sobrescrever descrição existente com vazio
             self.cursor.execute(
-                "UPDATE files SET thumbnailLink = COALESCE(?, thumbnailLink), webContentLink = COALESCE(?, webContentLink) WHERE file_id IN (?, ?) OR path IN (?, ?)",
-                (thumbnailLink, webContentLink, canon_id, raw_id, canon_id, raw_id),
+                f"UPDATE files SET thumbnailLink = COALESCE(?, thumbnailLink), "
+                f"webContentLink = COALESCE(?, webContentLink){exif_sql} "
+                f"WHERE file_id IN (?, ?) OR path IN (?, ?)",
+                (thumbnailLink, webContentLink, *exif_params, canon_id, raw_id, canon_id, raw_id),
             )
             updated = self.cursor.rowcount > 0
         else:
             self.cursor.execute(
-                "UPDATE files SET description = ?, thumbnailLink = COALESCE(?, thumbnailLink), webContentLink = COALESCE(?, webContentLink) WHERE file_id IN (?, ?) OR path IN (?, ?)",
-                (desc, thumbnailLink, webContentLink, canon_id, raw_id, canon_id, raw_id),
+                f"UPDATE files SET description = ?, thumbnailLink = COALESCE(?, thumbnailLink), "
+                f"webContentLink = COALESCE(?, webContentLink){exif_sql} "
+                f"WHERE file_id IN (?, ?) OR path IN (?, ?)",
+                (desc, thumbnailLink, webContentLink, *exif_params, canon_id, raw_id, canon_id, raw_id),
             )
             updated = self.cursor.rowcount > 0
             self.cursor.execute(

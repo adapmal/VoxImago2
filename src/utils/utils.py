@@ -68,13 +68,10 @@ def format_size(size_in_bytes):
         return f"{size_in_bytes / 1024**3:.2f} GB"
 
 def extrair_ano_banco_imagens(path):
-    partes = os.path.normpath(path).split(os.sep)
-    try:
-        idx = partes.index('Banco de Imagens')
-        ano = int(partes[idx + 1])
-        return ano
-    except (ValueError, IndexError):
-        return None
+    """Extrai o ano (4 dígitos) da pasta raiz recursiva do acervo, insensível a maiúsculas."""
+    from src.utils.date_sorting import extract_root_year_from_path
+    year = extract_root_year_from_path(path)
+    return year if year > 0 else None
 
 
 def send_to_recycle_bin(path):

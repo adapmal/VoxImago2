@@ -6,6 +6,7 @@ e permite filtrar o grid com um clique ou arrastar e soltar imagens para mover.
 
 import os
 import json
+import threading
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QTreeView,
     QHeaderView, QAbstractItemView, QPushButton, QInputDialog,
@@ -18,16 +19,48 @@ from src.utils.path_validation import validate_path_component
 
 
 class FolderFileSystemModel(QFileSystemModel):
-    """QFileSystemModel otimizado com detecção recursiva instantânea de subpastas do banco de dados e do disco local."""
+    """QFileSystemModel otimizado com detecção recursiva de subpastas (SQLite + varredura assíncrona controlada)."""
+
+    _disk_parents_loaded = pyqtSignal(int, object)
 
     def __init__(self, parent=None, root_dir=None):
         super().__init__(parent)
         self._known_parent_folders = set()
+        self._scan_state = {
+            'lock': threading.Lock(),
+            'gen': 0,
+            'closed': False,
+            'pending': None,
+            'thread': None,
+        }
+        state_ref = self._scan_state
+
+        def _mark_destroyed():
+            with state_ref['lock']:
+                state_ref['closed'] = True
+                state_ref['gen'] += 1
+                state_ref['pending'] = None
+
+        self.destroyed.connect(_mark_destroyed)
+        self._disk_parents_loaded.connect(self._on_disk_parents_loaded)
         self._load_parents_from_db()
         if root_dir:
             self._load_parents_from_disk(root_dir)
 
+    def _on_disk_parents_loaded(self, gen, found_parents):
+        with self._scan_state['lock']:
+            if self._scan_state['closed'] or gen != self._scan_state['gen']:
+                return
+        if not found_parents:
+            return
+        before = len(self._known_parent_folders)
+        self._known_parent_folders.update(found_parents)
+        if len(self._known_parent_folders) > before:
+            self.layoutAboutToBeChanged.emit()
+            self.layoutChanged.emit()
+
     def _load_parents_from_db(self):
+        con = None
         try:
             import sqlite3
             base_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -35,28 +68,146 @@ class FolderFileSystemModel(QFileSystemModel):
             if not os.path.exists(db_path):
                 db_path = os.path.abspath('data/file_index.db')
             if os.path.exists(db_path):
-                con = sqlite3.connect(db_path)
+                con = sqlite3.connect(f'file:{db_path}?mode=ro', uri=True, timeout=3.0)
                 q = "SELECT DISTINCT parentId FROM files WHERE mimeType IN ('folder', 'application/vnd.google-apps.folder', 'directory')"
                 for r in con.execute(q):
                     if r[0]:
                         self._known_parent_folders.add(os.path.normcase(os.path.normpath(r[0])))
-                con.close()
+                q_local = "SELECT DISTINCT parentId FROM files WHERE source='local' AND parentId IS NOT NULL AND parentId != ''"
+                for r in con.execute(q_local):
+                    if r[0]:
+                        norm_child = os.path.normpath(r[0])
+                        parent_of_folder = os.path.dirname(norm_child)
+                        if parent_of_folder and parent_of_folder != norm_child:
+                            self._known_parent_folders.add(os.path.normcase(parent_of_folder))
         except Exception:
             pass
+        finally:
+            if con is not None:
+                try:
+                    con.close()
+                except Exception:
+                    pass
+
+    def _invalidate_disk_scan(self):
+        with self._scan_state['lock']:
+            self._scan_state['gen'] += 1
+            self._scan_state['pending'] = None
+            return self._scan_state['gen']
 
     def _load_parents_from_disk(self, root_dir=None):
-        """Varre os diretórios em disco (~0.1s) e registra todas as pastas que possuem subpastas em qualquer nível."""
-        if not root_dir or not os.path.exists(root_dir):
-            return
-        try:
-            for root, dirs, _ in os.walk(root_dir):
-                if dirs:
-                    self._known_parent_folders.add(os.path.normcase(os.path.normpath(root)))
-        except Exception:
-            pass
+        """Agenda varredura em segundo plano (no máximo 1 worker ativo; sem I/O de disco na thread da UI)."""
+        state = self._scan_state
+        with state['lock']:
+            if state['closed']:
+                return
+            state['gen'] += 1
+            if not root_dir:
+                state['pending'] = None
+                return
+            gen = state['gen']
+            state['pending'] = (gen, str(root_dir))
+            active = state['thread']
+            if active is not None and active.is_alive():
+                # O worker unico ja ativo vai cancelar a varredura antiga e assumir o novo pending.
+                return
+
+            def _worker_loop():
+                try:
+                    while True:
+                        with state['lock']:
+                            if state['closed'] or state['pending'] is None:
+                                state['thread'] = None
+                                return
+                            cur_gen, target_root = state['pending']
+                            state['pending'] = None
+
+                        if not target_root:
+                            continue
+
+                        try:
+                            if not os.path.exists(target_root):
+                                continue
+                        except OSError:
+                            continue
+
+                        batch = set()
+                        try:
+                            for root, dirs, _ in os.walk(target_root):
+                                with state['lock']:
+                                    if state['closed'] or cur_gen != state['gen']:
+                                        dirs[:] = []
+                                        batch.clear()
+                                        break
+                                if dirs:
+                                    batch.add(os.path.normcase(os.path.normpath(root)))
+                                    if len(batch) >= 100:
+                                        payload = batch
+                                        batch = set()
+                                        with state['lock']:
+                                            stale = state['closed'] or cur_gen != state['gen']
+                                        if stale:
+                                            dirs[:] = []
+                                            break
+                                        try:
+                                            self._disk_parents_loaded.emit(cur_gen, payload)
+                                        except RuntimeError:
+                                            with state['lock']:
+                                                state['closed'] = True
+                                                state['pending'] = None
+                                                state['thread'] = None
+                                            return
+                        except Exception:
+                            pass
+
+                        if batch:
+                            with state['lock']:
+                                stale = state['closed'] or cur_gen != state['gen']
+                            if not stale:
+                                try:
+                                    self._disk_parents_loaded.emit(cur_gen, batch)
+                                except RuntimeError:
+                                    with state['lock']:
+                                        state['closed'] = True
+                                        state['pending'] = None
+                                        state['thread'] = None
+                                    return
+                finally:
+                    with state['lock']:
+                        if state['thread'] is threading.current_thread():
+                            state['thread'] = None
+
+            t = threading.Thread(target=_worker_loop, name='VoxImagoFolderScan', daemon=True)
+            state['thread'] = t
+            t.start()
+
+    def request_stop_background_scan(self) -> None:
+        """Invalida a varredura e sinaliza encerramento sem bloquear a thread da UI."""
+        state = self._scan_state
+        with state['lock']:
+            state['closed'] = True
+            state['gen'] += 1
+            state['pending'] = None
+
+    def stop_background_scan(self, timeout: float = 2.0) -> bool:
+        """Invalida e aguarda o encerramento cooperativo da varredura em segundo plano."""
+        self.request_stop_background_scan()
+        with self._scan_state['lock']:
+            t = self._scan_state['thread']
+        if t is not None and t.is_alive():
+            if timeout > 0:
+                t.join(timeout=float(timeout))
+            return not t.is_alive()
+        return True
+
+    def is_disk_scan_running(self) -> bool:
+        with self._scan_state['lock']:
+            t = self._scan_state['thread']
+            return bool(t is not None and t.is_alive())
 
     def refresh_subdirs_cache(self, root_dir=None):
-        """Recarrega os pais conhecidos a partir do DB e do disco local."""
+        """Invalida varredura anterior e recarrega os pais conhecidos a partir do DB e do disco."""
+        self._invalidate_disk_scan()
         self._known_parent_folders.clear()
         self._load_parents_from_db()
         if root_dir:
@@ -267,6 +418,7 @@ class FolderTreeWidget(QWidget):
     folderSelected = pyqtSignal(str)  # Emitido com o caminho completo da pasta selecionada
     filesDroppedOnFolder = pyqtSignal(list, str)  # (items, target_folder_path)
     compareFolderHashRequested = pyqtSignal(str)  # Abrir comparador de hash com esta pasta incluída
+    prepareFolderThumbnailsRequested = pyqtSignal(str)  # Abrir preparacao de miniaturas da pasta
 
     def __init__(self, root_dir=None, parent=None):
         super().__init__(parent)
@@ -277,6 +429,23 @@ class FolderTreeWidget(QWidget):
         self.setMaximumWidth(340)
 
         self._init_ui()
+
+    def request_stop_background_scan(self) -> None:
+        model = getattr(self, 'model', None)
+        if model is not None and hasattr(model, 'request_stop_background_scan'):
+            model.request_stop_background_scan()
+
+    def is_background_scan_running(self) -> bool:
+        model = getattr(self, 'model', None)
+        if model is not None and hasattr(model, 'is_disk_scan_running'):
+            return bool(model.is_disk_scan_running())
+        return False
+
+    def stop_background_scan(self, timeout: float = 2.0) -> bool:
+        model = getattr(self, 'model', None)
+        if model is not None and hasattr(model, 'stop_background_scan'):
+            return model.stop_background_scan(timeout=timeout)
+        return True
 
     def _determine_root_dir(self):
         if self.config_mgr.is_sandbox():
@@ -428,6 +597,11 @@ class FolderTreeWidget(QWidget):
         action_compare_hash = menu.addAction("🧹 Comparar Pasta por Hash com Outras...")
         action_compare_hash.triggered.connect(
             lambda: self.compareFolderHashRequested.emit(os.path.normpath(target_path))
+        )
+
+        action_prepare_thumbs = menu.addAction("🖼️ Preparar miniaturas desta pasta…")
+        action_prepare_thumbs.triggered.connect(
+            lambda: self.prepareFolderThumbnailsRequested.emit(os.path.normpath(target_path))
         )
 
         menu.exec(self.tree_view.viewport().mapToGlobal(position))

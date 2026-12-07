@@ -207,13 +207,25 @@ def heal_single_record_in_db(
         name_agg = normalize_aggressive(new_name)
         desc_norm = norm_engine.normalize_text(old_desc or "")
 
+        from src.utils.date_sorting import NO_DATE_SENTINEL, extract_root_year_from_path
+        table_cols = {r[1] for r in cursor.execute("PRAGMA table_info(files)").fetchall()}
+        has_date_cols = {'folder_year', 'exif_date_taken', 'sort_date'}.issubset(table_cols)
+        new_folder_year = extract_root_year_from_path(canon_new_id)
+        date_sql = (
+            f", folder_year = ?, "
+            f"sort_date = COALESCE(exif_date_taken, NULLIF(?, 0), NULLIF(createdTime, 0), {NO_DATE_SENTINEL})"
+            if has_date_cols
+            else ""
+        )
+        date_params = (new_folder_year, new_mtime) if has_date_cols else ()
+
         if canon_new_id == old_file_id:
             cursor.execute(
-                """UPDATE files
-                   SET name = ?, path = ?, parentId = ?, size = ?, modifiedTime = ?,
-                       name_normalized = ?, name_aggressive = ?
-                   WHERE file_id = ?""",
-                (new_name, canon_new_id, new_parent, new_size, new_mtime, name_norm, name_agg, old_file_id),
+                f"""UPDATE files
+                    SET name = ?, path = ?, parentId = ?, size = ?, modifiedTime = ?,
+                        name_normalized = ?, name_aggressive = ?{date_sql}
+                    WHERE file_id = ?""",
+                (new_name, canon_new_id, new_parent, new_size, new_mtime, name_norm, name_agg, *date_params, old_file_id),
             )
             if commit and conn:
                 conn.commit()
@@ -237,17 +249,17 @@ def heal_single_record_in_db(
             merged_desc_norm = norm_engine.normalize_text(merged_desc)
 
             cursor.execute(
-                """UPDATE files
-                   SET name = ?, path = ?, parentId = ?, size = ?, modifiedTime = ?,
-                       description = ?, thumbnailLink = ?, thumbnailPath = ?,
-                       webContentLink = ?, starred = ?, thumbnailRotation = ?,
-                       name_normalized = ?, name_aggressive = ?
-                   WHERE file_id = ?""",
+                f"""UPDATE files
+                    SET name = ?, path = ?, parentId = ?, size = ?, modifiedTime = ?,
+                        description = ?, thumbnailLink = ?, thumbnailPath = ?,
+                        webContentLink = ?, starred = ?, thumbnailRotation = ?,
+                        name_normalized = ?, name_aggressive = ?{date_sql}
+                    WHERE file_id = ?""",
                 (
                     new_name, canon_new_id, new_parent, new_size, new_mtime,
                     merged_desc, merged_tlink, merged_tpath,
                     merged_wlink, merged_star, merged_rot,
-                    name_norm, name_agg, canon_new_id,
+                    name_norm, name_agg, *date_params, canon_new_id,
                 ),
             )
             cursor.execute(
@@ -260,14 +272,14 @@ def heal_single_record_in_db(
             cursor.execute("DELETE FROM search_index WHERE file_id = ?", (old_file_id,))
         else:
             cursor.execute(
-                """UPDATE files
-                   SET file_id = ?, name = ?, path = ?, parentId = ?,
-                       size = ?, modifiedTime = ?,
-                       name_normalized = ?, name_aggressive = ?
-                   WHERE file_id = ?""",
+                f"""UPDATE files
+                    SET file_id = ?, name = ?, path = ?, parentId = ?,
+                        size = ?, modifiedTime = ?,
+                        name_normalized = ?, name_aggressive = ?{date_sql}
+                    WHERE file_id = ?""",
                 (
                     canon_new_id, new_name, canon_new_id, new_parent,
-                    new_size, new_mtime, name_norm, name_agg, old_file_id,
+                    new_size, new_mtime, name_norm, name_agg, *date_params, old_file_id,
                 ),
             )
             cursor.execute(
@@ -632,12 +644,7 @@ def reconcile_moved_paths(
         new_folder_items = []
         for canon_d, (dname, _cd, parent_d, mtime, ctime) in disk_folders.items():
             if canon_d not in db_folders:
-                data_mais_antiga = min(ctime, mtime)
-                ano_caminho = extrair_ano_banco_imagens(canon_d)
-                if ano_caminho and ano_caminho < datetime.fromtimestamp(data_mais_antiga).year:
-                    data_final = int(datetime(ano_caminho, 1, 1, tzinfo=timezone.utc).timestamp())
-                else:
-                    data_final = data_mais_antiga
+                ano_caminho = extrair_ano_banco_imagens(canon_d) or 0
                 new_folder_items.append({
                     "id": canon_d,
                     "name": dname,
@@ -649,7 +656,8 @@ def reconcile_moved_paths(
                     "thumbnailPath": "",
                     "size": 0,
                     "modifiedTime": mtime,
-                    "createdTime": data_final,
+                    "createdTime": ctime,
+                    "folder_year": ano_caminho,
                     "parentId": parent_d,
                     "webContentLink": None,
                 })
@@ -811,6 +819,10 @@ def reconcile_moved_paths(
         fts_inserts = []
         link_updates = []
 
+        from src.utils.date_sorting import NO_DATE_SENTINEL, extract_root_year_from_path
+        table_cols_batch = {r[1] for r in cursor.execute("PRAGMA table_info(files)").fetchall()}
+        has_date_cols_batch = {'folder_year', 'exif_date_taken', 'sort_date'}.issubset(table_cols_batch)
+
         for pos, (srow, dinfo) in enumerate(relocations, start=1):
             old_fid = srow[0]
             old_path = srow[2] or old_fid
@@ -829,10 +841,17 @@ def reconcile_moved_paths(
             name_norm = norm_engine.normalize_text(new_name)
             name_agg = normalize_aggressive(new_name)
 
-            files_updates.append((
-                canon_new_id, new_name, canon_new_id, new_parent,
-                new_size, new_mtime, name_norm, name_agg, old_fid,
-            ))
+            if has_date_cols_batch:
+                files_updates.append((
+                    canon_new_id, new_name, canon_new_id, new_parent,
+                    new_size, new_mtime, name_norm, name_agg,
+                    extract_root_year_from_path(canon_new_id), new_mtime, old_fid,
+                ))
+            else:
+                files_updates.append((
+                    canon_new_id, new_name, canon_new_id, new_parent,
+                    new_size, new_mtime, name_norm, name_agg, old_fid,
+                ))
             fts_rowid = fts_rowid_by_fid.get(old_fid)
             if fts_rowid is not None:
                 fts_updates_by_rowid.append((
@@ -849,14 +868,26 @@ def reconcile_moved_paths(
                 progress_callback(pct, f"Preparando atualização: {pos:,}/{len(relocations):,} arquivos movidos...")
 
         if files_updates:
-            cursor.executemany(
-                """UPDATE OR REPLACE files
-                   SET file_id = ?, name = ?, path = ?, parentId = ?,
-                       size = ?, modifiedTime = ?,
-                       name_normalized = ?, name_aggressive = ?
-                   WHERE file_id = ?""",
-                files_updates,
-            )
+            if has_date_cols_batch:
+                cursor.executemany(
+                    f"""UPDATE OR REPLACE files
+                        SET file_id = ?, name = ?, path = ?, parentId = ?,
+                            size = ?, modifiedTime = ?,
+                            name_normalized = ?, name_aggressive = ?,
+                            folder_year = ?,
+                            sort_date = COALESCE(exif_date_taken, NULLIF(?, 0), NULLIF(createdTime, 0), {NO_DATE_SENTINEL})
+                        WHERE file_id = ?""",
+                    files_updates,
+                )
+            else:
+                cursor.executemany(
+                    """UPDATE OR REPLACE files
+                       SET file_id = ?, name = ?, path = ?, parentId = ?,
+                           size = ?, modifiedTime = ?,
+                           name_normalized = ?, name_aggressive = ?
+                       WHERE file_id = ?""",
+                    files_updates,
+                )
             if fts_updates_by_rowid:
                 cursor.executemany(
                     """UPDATE search_index
@@ -935,12 +966,7 @@ def reconcile_moved_paths(
             if canon_f in claimed_canon_paths:
                 continue
             fname, _full_f, _cf, parent_f, fsize, mtime, ctime = info
-            data_mais_antiga = min(ctime, mtime)
-            ano_caminho = extrair_ano_banco_imagens(canon_f)
-            if ano_caminho and ano_caminho < datetime.fromtimestamp(data_mais_antiga).year:
-                data_final = int(datetime(ano_caminho, 1, 1, tzinfo=timezone.utc).timestamp())
-            else:
-                data_final = data_mais_antiga
+            ano_caminho = extrair_ano_banco_imagens(canon_f) or 0
             mimetypes.add_type('video/mp2t', '.mts')
             mimetypes.add_type('video/mp2t', '.m2ts')
             mimetypes.add_type('video/mp2t', '.ts')
@@ -956,7 +982,8 @@ def reconcile_moved_paths(
                 "thumbnailPath": "",
                 "size": fsize,
                 "modifiedTime": mtime,
-                "createdTime": data_final,
+                "createdTime": ctime,
+                "folder_year": ano_caminho,
                 "parentId": parent_f,
                 "webContentLink": None,
             })

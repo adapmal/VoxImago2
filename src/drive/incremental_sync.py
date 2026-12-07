@@ -68,7 +68,7 @@ class IncrementalSyncWorker(QObject):
                 'pageSize': 1000,
                 'includeItemsFromAllDrives': True,
                 'supportsAllDrives': True,
-                'fields': "nextPageToken, files(id, name, mimeType, description, size, md5Checksum, modifiedTime, createdTime, parents, thumbnailLink, webViewLink)",
+                'fields': "nextPageToken, files(id, name, mimeType, description, size, md5Checksum, modifiedTime, createdTime, parents, thumbnailLink, webViewLink, imageMediaMetadata(time))",
             }
 
             current_drive = self.config_mgr.get_current_drive_id()
@@ -131,6 +131,7 @@ class IncrementalSyncWorker(QObject):
             match_roots = configured_operation_roots(self.config_mgr)
             link_index = build_local_link_index(local_indexer.cursor, match_roots)
             match_outcomes = Counter()
+            inserted_drive_items = False
 
             for position, file in enumerate(updated_files, start=1):
                 if self._cancelled:
@@ -148,15 +149,25 @@ class IncrementalSyncWorker(QObject):
                 desc = (file.get('description') or '').strip()
                 norm_desc = norm_engine.normalize_text(desc)
                 wlink = file.get('webViewLink', '')
+                tlink = (file.get('thumbnailLink') or '').strip() or None
                 parents = file.get('parents', [])
                 parent_id = parents[0] if parents else None
                 mod_time = int(datetime.strptime(file.get('modifiedTime'), "%Y-%m-%dT%H:%M:%S.%fZ").timestamp()) if file.get('modifiedTime') else int(time.time())
-                
+                from src.utils.date_sorting import NO_DATE_SENTINEL, parse_exif_datetime_to_ts
+                exif_ts = parse_exif_datetime_to_ts((file.get('imageMediaMetadata') or {}).get('time'))
+                drive_exif_sql = (
+                    f", exif_date_taken = ?, "
+                    f"sort_date = COALESCE(?, NULLIF(?, 0), NULLIF(createdTime, 0), {NO_DATE_SENTINEL})"
+                    if exif_ts is not None
+                    else f", sort_date = COALESCE(exif_date_taken, NULLIF(?, 0), NULLIF(createdTime, 0), {NO_DATE_SENTINEL})"
+                )
+                drive_exif_params = (exif_ts, exif_ts, mod_time) if exif_ts is not None else (mod_time,)
+
                 # 1. Atualizar registro no banco onde file_id = fid (drive) com proteção de descrição vazia (F8)
                 if desc:
                     local_indexer.cursor.execute(
-                        "UPDATE files SET description = ?, modifiedTime = ?, webContentLink = ? WHERE file_id = ?",
-                        (desc, mod_time, wlink, fid)
+                        f"UPDATE files SET description = ?, modifiedTime = ?, webContentLink = ?{drive_exif_sql} WHERE file_id = ?",
+                        (desc, mod_time, wlink, *drive_exif_params, fid)
                     )
                     drive_updated = (local_indexer.cursor.rowcount > 0)
                     local_indexer.cursor.execute(
@@ -165,8 +176,8 @@ class IncrementalSyncWorker(QObject):
                     )
                 else:
                     local_indexer.cursor.execute(
-                        "UPDATE files SET modifiedTime = ?, webContentLink = COALESCE(?, webContentLink) WHERE file_id = ?",
-                        (mod_time, wlink, fid)
+                        f"UPDATE files SET modifiedTime = ?, webContentLink = COALESCE(?, webContentLink){drive_exif_sql} WHERE file_id = ?",
+                        (mod_time, wlink, *drive_exif_params, fid)
                     )
                     drive_updated = (local_indexer.cursor.rowcount > 0)
 
@@ -203,10 +214,17 @@ class IncrementalSyncWorker(QObject):
                     # ``modifiedTime`` do registro local descreve os bytes no
                     # disco e faz parte da chave da thumbnail. Uma alteracao de
                     # tag no Drive nao pode fingir que a imagem local mudou.
+                    local_exif_sql = (
+                        f", exif_date_taken = ?, "
+                        f"sort_date = COALESCE(?, NULLIF(modifiedTime, 0), NULLIF(createdTime, 0), {NO_DATE_SENTINEL})"
+                        if exif_ts is not None
+                        else ""
+                    )
+                    local_exif_params = (exif_ts, exif_ts) if exif_ts is not None else ()
                     if desc:
                         local_indexer.cursor.execute(
-                            "UPDATE files SET description = ?, webContentLink = ? WHERE file_id = ?",
-                            (desc, wlink, target_local_fid)
+                            f"UPDATE files SET description = ?, thumbnailLink = COALESCE(?, thumbnailLink), webContentLink = ?{local_exif_sql} WHERE file_id = ?",
+                            (desc, tlink, wlink, *local_exif_params, target_local_fid)
                         )
                         local_indexer.cursor.execute(
                             "UPDATE search_index SET description = ?, normalized_description = ? WHERE file_id = ?",
@@ -214,8 +232,8 @@ class IncrementalSyncWorker(QObject):
                         )
                     else:
                         local_indexer.cursor.execute(
-                            "UPDATE files SET webContentLink = COALESCE(?, webContentLink) WHERE file_id = ?",
-                            (wlink, target_local_fid)
+                            f"UPDATE files SET thumbnailLink = COALESCE(?, thumbnailLink), webContentLink = COALESCE(?, webContentLink){local_exif_sql} WHERE file_id = ?",
+                            (tlink, wlink, *local_exif_params, target_local_fid)
                         )
                     local_updated = True
 
@@ -238,11 +256,13 @@ class IncrementalSyncWorker(QObject):
                         'size': int(file.get('size', 0)) if file.get('size') else 0,
                         'modifiedTime': mod_time,
                         'createdTime': created_time,
+                        'exif_date_taken': exif_ts,
                         'parentId': file.get('parents', [''])[0] if file.get('parents') else '',
                         'path': None,
                         'webContentLink': wlink,
                     }
                     local_indexer.save_files_in_batch([new_item], source='drive')
+                    inserted_drive_items = True
 
                 if (position == 1 or position % 25 == 0
                         or position == total_updated):
@@ -260,6 +280,18 @@ class IncrementalSyncWorker(QObject):
                 # de processos externos ou de uma interrupcao inesperada.
                 if position % 100 == 0:
                     local_indexer.conn.commit()
+
+            if inserted_drive_items:
+                try:
+                    from src.utils.date_sorting import resolve_drive_folder_years
+                    drive_years = resolve_drive_folder_years(local_indexer.cursor)
+                    if drive_years:
+                        local_indexer.cursor.executemany(
+                            "UPDATE files SET folder_year = ? WHERE file_id = ? AND source = 'drive'",
+                            [(yr, dfid) for dfid, yr in drive_years.items() if yr > 0],
+                        )
+                except Exception:
+                    logging.debug("Falha ao resolver folder_year incremental do Drive.", exc_info=True)
 
             local_indexer.conn.commit()
             logging.info(

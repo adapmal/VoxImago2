@@ -106,13 +106,7 @@ class LocalScan(QObject):
                     try:
                         modified = int(os.path.getmtime(dir_path))
                         created = int(os.path.getctime(dir_path))
-                        data_mais_antiga = min(created, modified)
-                        ano_caminho = extrair_ano_banco_imagens(dir_path)
-                        if ano_caminho and ano_caminho < datetime.fromtimestamp(data_mais_antiga).year:
-                            data_final = int(
-                                datetime(ano_caminho, 1, 1, tzinfo=timezone.utc).timestamp())
-                        else:
-                            data_final = data_mais_antiga
+                        ano_caminho = extrair_ano_banco_imagens(dir_path) or 0
                         if modified < 0:
                             logging.warning(
                                 f"Aviso: Tempo de modificação negativo para {dir_path}")
@@ -131,7 +125,8 @@ class LocalScan(QObject):
                         'thumbnailPath': '',
                         'size': 0,
                         'modifiedTime': modified,
-                        'createdTime': data_final,
+                        'createdTime': created,
+                        'folder_year': ano_caminho,
                         'parentId': parent_id,
                         'webContentLink': None,
                     }
@@ -156,13 +151,7 @@ class LocalScan(QObject):
                         size = os.path.getsize(file_path)
                         modified = int(os.path.getmtime(file_path))
                         created = int(os.path.getctime(file_path))
-                        data_mais_antiga = min(created, modified)
-                        ano_caminho = extrair_ano_banco_imagens(file_path)
-                        if ano_caminho and ano_caminho < datetime.fromtimestamp(data_mais_antiga).year:
-                            data_final = int(
-                                datetime(ano_caminho, 1, 1, tzinfo=timezone.utc).timestamp())
-                        else:
-                            data_final = data_mais_antiga
+                        ano_caminho = extrair_ano_banco_imagens(file_path) or 0
                         if modified < 0:
                             logging.warning(
                                 f"Aviso: Tempo de modificação negativo para {file_path}")
@@ -182,7 +171,8 @@ class LocalScan(QObject):
                         'thumbnailPath': '',
                         'size': size,
                         'modifiedTime': modified,
-                        'createdTime': data_final,
+                        'createdTime': created,
+                        'folder_year': ano_caminho,
                         'parentId': parent_id,
                         'webContentLink': None,
                     }
@@ -237,10 +227,6 @@ class LocalScan(QObject):
 
 
 def extrair_ano_banco_imagens(path):
-    partes = os.path.normpath(path).split(os.sep)
-    try:
-        idx = partes.index('Banco de Imagens')
-        ano = int(partes[idx + 1])
-        return ano
-    except (ValueError, IndexError):
-        return None
+    from src.utils.date_sorting import extract_root_year_from_path
+    year = extract_root_year_from_path(path)
+    return year if year > 0 else None

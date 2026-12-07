@@ -75,7 +75,7 @@ def sync_single_folder_snapshot(db_path: str, folder_path: str, cancel_check=Non
                     is_dir = entry.is_dir(follow_symlinks=False)
                 except OSError:
                     continue
-                valid_entries.append((entry.name, is_dir, int(st.st_mtime), int(st.st_size)))
+                valid_entries.append((entry.name, is_dir, int(st.st_mtime), int(st.st_ctime), int(st.st_size)))
     except OSError:
         return summary
 
@@ -87,6 +87,7 @@ def sync_single_folder_snapshot(db_path: str, folder_path: str, cancel_check=Non
     from src.database.search import SearchEngine
     from src.drive.match import normalize_aggressive
     from src.services.path_reconciler import resolve_and_heal_local_path
+    from src.utils.date_sorting import NO_DATE_SENTINEL, compute_sort_date
     from src.utils.utils import extrair_ano_banco_imagens
 
     # isolation_level=None permite controle explícito de BEGIN IMMEDIATE / COMMIT / ROLLBACK
@@ -141,6 +142,7 @@ def sync_single_folder_snapshot(db_path: str, folder_path: str, cancel_check=Non
 
         file_cols = {row[1] for row in cursor.execute("PRAGMA table_info(files)").fetchall()}
         has_norm_cols = ('name_normalized' in file_cols and 'name_aggressive' in file_cols)
+        has_date_sort_cols = {'folder_year', 'exif_date_taken', 'sort_date'}.issubset(file_cols)
         has_search_index = bool(
             cursor.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='search_index' LIMIT 1"
@@ -158,7 +160,7 @@ def sync_single_folder_snapshot(db_path: str, folder_path: str, cancel_check=Non
         cleared_pending = []
         actual_names = set()
 
-        for name, is_dir, modified, size in valid_entries:
+        for name, is_dir, modified, created, size in valid_entries:
             entry_path = os.path.normcase(os.path.normpath(os.path.join(norm_folder, name)))
             actual_names.add(name.lower())
             db_row = db_by_name.get(name.lower())
@@ -171,13 +173,9 @@ def sync_single_folder_snapshot(db_path: str, folder_path: str, cancel_check=Non
                 if not db_row:
                     added_count += 1
                 try:
-                    ano_caminho = extrair_ano_banco_imagens(entry_path)
-                    if ano_caminho and ano_caminho < datetime.fromtimestamp(modified).year:
-                        data_final = int(datetime(ano_caminho, 1, 1, tzinfo=timezone.utc).timestamp())
-                    else:
-                        data_final = modified
+                    ano_caminho = extrair_ano_banco_imagens(entry_path) or 0
                 except Exception:
-                    data_final = modified
+                    ano_caminho = 0
 
                 if is_dir:
                     mime_type = 'folder'
@@ -193,7 +191,8 @@ def sync_single_folder_snapshot(db_path: str, folder_path: str, cancel_check=Non
                     'mimeType': mime_type,
                     'size': size,
                     'modifiedTime': modified,
-                    'createdTime': data_final,
+                    'createdTime': created,
+                    'folder_year': ano_caminho,
                     'parentId': norm_folder,
                 })
                 if db_row and db_id_differs:
@@ -293,27 +292,34 @@ def sync_single_folder_snapshot(db_path: str, folder_path: str, cancel_check=Non
 
             if live_existing is not None:
                 # Registro já existe: atualiza SOMENTE colunas de disco, nunca sobrescrevendo
-                # description, thumbnailRotation, starred, webContentLink ou thumbnails!
+                # description, thumbnailRotation, starred, webContentLink, exif_date_taken ou createdTime!
                 live_name, live_desc = live_existing[0], live_existing[1] or ''
+                date_set_sql = (
+                    f", folder_year = ?, "
+                    f"sort_date = COALESCE(exif_date_taken, NULLIF(?, 0), NULLIF(createdTime, 0), {NO_DATE_SENTINEL})"
+                    if has_date_sort_cols
+                    else ""
+                )
+                date_set_params = (item['folder_year'], item['modifiedTime']) if has_date_sort_cols else ()
                 if has_norm_cols:
                     cursor.execute(
-                        """UPDATE files
-                           SET name = ?, path = ?, size = ?, modifiedTime = ?, parentId = ?,
-                               name_normalized = ?, name_aggressive = ?
-                           WHERE file_id = ? AND source = 'local'""",
+                        f"""UPDATE files
+                            SET name = ?, path = ?, size = ?, modifiedTime = ?, parentId = ?,
+                                name_normalized = ?, name_aggressive = ?{date_set_sql}
+                            WHERE file_id = ? AND source = 'local'""",
                         (
                             item['name'], item['path'], item['size'], item['modifiedTime'],
-                            item['parentId'], name_norm, name_agg, fid,
+                            item['parentId'], name_norm, name_agg, *date_set_params, fid,
                         ),
                     )
                 else:
                     cursor.execute(
-                        """UPDATE files
-                           SET name = ?, path = ?, size = ?, modifiedTime = ?, parentId = ?
-                           WHERE file_id = ? AND source = 'local'""",
+                        f"""UPDATE files
+                            SET name = ?, path = ?, size = ?, modifiedTime = ?, parentId = ?{date_set_sql}
+                            WHERE file_id = ? AND source = 'local'""",
                         (
                             item['name'], item['path'], item['size'], item['modifiedTime'],
-                            item['parentId'], fid,
+                            item['parentId'], *date_set_params, fid,
                         ),
                     )
                 if has_search_index and live_name != item['name']:
@@ -340,12 +346,18 @@ def sync_single_folder_snapshot(db_path: str, folder_path: str, cancel_check=Non
                 rotation = 0
                 mime_type = item['mimeType']
                 created_time = item['createdTime']
+                exif_ts = None
+                exif_checked = None
                 if old_casing_id:
+                    old_cols = (
+                        "description, thumbnailLink, thumbnailPath, webContentLink, "
+                        "starred, thumbnailRotation, mimeType, createdTime"
+                        + (", exif_date_taken, exif_checked_mtime" if has_date_sort_cols and 'exif_checked_mtime' in file_cols else "")
+                    )
                     old_live = cursor.execute(
-                        """SELECT description, thumbnailLink, thumbnailPath, webContentLink,
-                                  starred, thumbnailRotation, mimeType, createdTime
-                           FROM files
-                           WHERE file_id = ? AND source = 'local' LIMIT 1""",
+                        f"""SELECT {old_cols}
+                            FROM files
+                            WHERE file_id = ? AND source = 'local' LIMIT 1""",
                         (old_casing_id,),
                     ).fetchone()
                     if old_live:
@@ -359,37 +371,39 @@ def sync_single_folder_snapshot(db_path: str, folder_path: str, cancel_check=Non
                             mime_type = old_live[6]
                         if old_live[7]:
                             created_time = old_live[7]
+                        if len(old_live) > 9:
+                            exif_ts = old_live[8]
+                            exif_checked = old_live[9]
 
+                insert_cols = [
+                    'file_id', 'name', 'path', 'mimeType', 'source', 'description',
+                    'thumbnailLink', 'thumbnailPath', 'size', 'modifiedTime', 'createdTime',
+                    'parentId', 'webContentLink', 'starred', 'thumbnailRotation',
+                ]
+                insert_vals = [
+                    fid, item['name'], item['path'], mime_type, 'local', desc,
+                    thumb_link, thumb_path, item['size'], item['modifiedTime'], created_time,
+                    item['parentId'], web_link, starred, rotation,
+                ]
                 if has_norm_cols:
-                    cursor.execute(
-                        """INSERT INTO files (
-                               file_id, name, path, mimeType, source, description,
-                               thumbnailLink, thumbnailPath, size, modifiedTime, createdTime,
-                               parentId, webContentLink, starred, thumbnailRotation,
-                               name_normalized, name_aggressive
-                           ) VALUES (?, ?, ?, ?, 'local', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                        (
-                            fid, item['name'], item['path'], mime_type,
-                            desc, thumb_link, thumb_path,
-                            item['size'], item['modifiedTime'], created_time,
-                            item['parentId'], web_link, starred, rotation,
-                            name_norm, name_agg,
-                        ),
-                    )
-                else:
-                    cursor.execute(
-                        """INSERT INTO files (
-                               file_id, name, path, mimeType, source, description,
-                               thumbnailLink, thumbnailPath, size, modifiedTime, createdTime,
-                               parentId, webContentLink, starred, thumbnailRotation
-                           ) VALUES (?, ?, ?, ?, 'local', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                        (
-                            fid, item['name'], item['path'], mime_type,
-                            desc, thumb_link, thumb_path,
-                            item['size'], item['modifiedTime'], created_time,
-                            item['parentId'], web_link, starred, rotation,
-                        ),
-                    )
+                    insert_cols.extend(['name_normalized', 'name_aggressive'])
+                    insert_vals.extend([name_norm, name_agg])
+                if has_date_sort_cols:
+                    insert_cols.extend(['folder_year', 'exif_date_taken', 'sort_date'])
+                    insert_vals.extend([
+                        item['folder_year'],
+                        exif_ts,
+                        compute_sort_date(exif_ts, item['modifiedTime'], created_time),
+                    ])
+                    if 'exif_checked_mtime' in file_cols:
+                        insert_cols.append('exif_checked_mtime')
+                        insert_vals.append(exif_checked)
+
+                placeholders_ins = ', '.join('?' for _ in insert_cols)
+                cursor.execute(
+                    f"INSERT INTO files ({', '.join(insert_cols)}) VALUES ({placeholders_ins})",
+                    insert_vals,
+                )
                 if has_search_index:
                     cursor.execute("DELETE FROM search_index WHERE file_id = ?", (fid,))
                     cursor.execute(
@@ -512,18 +526,30 @@ class FolderSyncThread(QThread):
 class list_update:
     @staticmethod
     def _sort_files(files, sort_order):
+        from src.utils.date_sorting import date_sort_key
         if sort_order == "created_desc":
-            return sorted(files, key=lambda x: x.get("createdTime", 0), reverse=True)
+            return sorted(files, key=date_sort_key, reverse=True)
         elif sort_order == "created_asc":
-            return sorted(files, key=lambda x: x.get("createdTime", 0))
+            return sorted(files, key=date_sort_key)
         elif sort_order == "modified_desc":
-            return sorted(files, key=lambda x: x.get("modifiedTime", 0), reverse=True)
+            return sorted(
+                files,
+                key=lambda x: (x.get("modifiedTime") or 0, (x.get("name") or "").lower(), str(x.get("id") or "")),
+                reverse=True,
+            )
         elif sort_order == "modified_asc":
-            return sorted(files, key=lambda x: x.get("modifiedTime", 0))
+            return sorted(
+                files,
+                key=lambda x: (x.get("modifiedTime") or 0, (x.get("name") or "").lower(), str(x.get("id") or "")),
+            )
         elif sort_order == "name_asc":
-            return sorted(files, key=lambda x: x.get("name", "").lower())
+            return sorted(files, key=lambda x: ((x.get("name") or "").lower(), str(x.get("id") or "")))
         elif sort_order == "name_desc":
-            return sorted(files, key=lambda x: x.get("name", "").lower(), reverse=True)
+            return sorted(files, key=lambda x: ((x.get("name") or "").lower(), str(x.get("id") or "")), reverse=True)
+        elif sort_order == "size_asc":
+            return sorted(files, key=lambda x: (x.get("size") or 0, (x.get("name") or "").lower(), str(x.get("id") or "")))
+        elif sort_order == "size_desc":
+            return sorted(files, key=lambda x: (x.get("size") or 0, (x.get("name") or "").lower(), str(x.get("id") or "")), reverse=True)
         return files
 
     @staticmethod
@@ -610,15 +636,25 @@ class list_update:
                     file_row = None
                     if hasattr(app, 'indexer') and app.indexer:
                         try:
+                            from src.utils.date_sorting import compute_sort_date, extract_root_year_from_path
                             app.indexer.ensure_conn()
+                            cols = {row[1] for row in app.indexer.cursor.execute("PRAGMA table_info(files)").fetchall()}
+                            has_dcols = {'folder_year', 'exif_date_taken', 'sort_date'}.issubset(cols)
+                            sel = (
+                                "file_id, name, path, mimeType, source, description, thumbnailLink, thumbnailPath, "
+                                "size, modifiedTime, createdTime, parentId, starred, webContentLink, thumbnailRotation"
+                                + (", exif_date_taken, sort_date" if has_dcols else "")
+                            )
                             app.indexer.cursor.execute(
-                                "SELECT file_id, name, path, mimeType, source, description, thumbnailLink, thumbnailPath, size, modifiedTime, createdTime, parentId, starred, webContentLink, thumbnailRotation FROM files WHERE file_id = ? OR path = ? LIMIT 1",
+                                f"SELECT {sel} FROM files WHERE file_id = ? OR path = ? LIMIT 1",
                                 (it.file_id, it.path)
                             )
                             r = app.indexer.cursor.fetchone()
                             if r:
                                 fid_val = r[0]
                                 desc_val = desc_overlay.get(fid_val, r[5] or '')
+                                exif_val = r[15] if len(r) > 15 else None
+                                sort_val = r[16] if len(r) > 16 else compute_sort_date(exif_val, r[9], r[10])
                                 file_row = {
                                     'id': r[0],
                                     'name': r[1],
@@ -633,6 +669,9 @@ class list_update:
                                     'size': r[8],
                                     'modifiedTime': r[9],
                                     'createdTime': r[10],
+                                    'folder_year': extract_root_year_from_path(it.new_value),
+                                    'exif_date_taken': exif_val,
+                                    'sort_date': sort_val,
                                     'parentId': os.path.dirname(it.new_value),
                                     'starred': bool(r[12]),
                                     'webContentLink': r[13],
@@ -696,28 +735,16 @@ class list_update:
 
         if not app.search_term and folder_id is None:
             app.advanced_filters['path_filter'] = norm_filter
-            
+
             if app.advanced_filters.get('is_starred') or app.advanced_filters.get('extension') not in [None, '']:
                 filter_type = 'all'
-                local_files = app.search_engine.load_files_paged(
-                    'local', app.current_page, app.page_size, None, app.current_sort, filter_type, None, app.advanced_filters, explorer_special=app.explorer_special_active
-                )
-                drive_files = []
-                if app.is_authenticated and app.show_drive_metadata:
-                    drive_files = app.search_engine.load_files_paged(
-                        'drive', app.current_page, app.page_size, None, app.current_sort, filter_type, None, app.advanced_filters, explorer_special=app.explorer_special_active
-                    )
-                all_files = local_files + drive_files
-            else:
-                local_files = app.search_engine.load_files_paged(
-                    'local', app.current_page, app.page_size, None, app.current_sort, filter_type, None, app.advanced_filters, explorer_special=app.explorer_special_active
-                )
-                drive_files = []
-                if app.is_authenticated and app.show_drive_metadata:
-                    drive_files = app.search_engine.load_files_paged(
-                        'drive', app.current_page, app.page_size, None, app.current_sort, filter_type, None, app.advanced_filters, explorer_special=app.explorer_special_active
-                    )
-                all_files = local_files + drive_files
+
+            # Ordena o conjunto completo (local ou local+drive juntos) no SQLite ANTES de paginar,
+            # evitando misturar páginas ordenadas separadamente.
+            combined_source = None if (app.is_authenticated and app.show_drive_metadata) else 'local'
+            all_files = app.search_engine.load_files_paged(
+                combined_source, app.current_page, app.page_size, None, app.current_sort, filter_type, None, app.advanced_filters, explorer_special=app.explorer_special_active
+            )
 
             all_files = list_update._apply_virtual_staging_overlay(app, all_files, norm_filter)
             return list_update._sort_files(all_files, app.current_sort)
