@@ -1385,16 +1385,28 @@ class DriveFileGalleryApp(QMainWindow):
                 'Aguarde a fila ou a sincronizacao terminar.',
             )
             return False
-        try:
-            if ((self.inc_sync_thread and self.inc_sync_thread.isRunning())
-                    or (self.local_scan_thread and self.local_scan_thread.isRunning())):
+        queue = getattr(getattr(self, 'main_bar', None), 'staging_queue', None)
+        workers = [
+            getattr(self, name, None) for name in (
+                'inc_sync_thread', 'local_scan_thread', 'reconcile_thread',
+                'exif_cache_thread', '_folder_sync_active_thread',
+                'catalog_backup_worker', '_queue_confirmation_worker',
+            )
+        ] + list(getattr(self, '_folder_sync_threads', ()) or ()) + [
+            getattr(queue, '_autosave_worker', None),
+            getattr(getattr(self, 'details_panel', None), '_batch_worker', None),
+        ]
+        for worker in workers:
+            try:
+                running = worker is not None and worker.isRunning()
+            except RuntimeError:  # objeto Qt ja encerrado/liberado
+                running = False
+            if running:
                 QMessageBox.warning(
                     self, 'Operacao em andamento',
-                    'Aguarde a sincronizacao ou varredura terminar.',
+                    'Aguarde a gravacao, sincronizacao ou varredura terminar antes do reparo.',
                 )
                 return False
-        except (AttributeError, RuntimeError):
-            pass
         self.maintenance_running = True
         if hasattr(self, 'main_bar'):
             self.main_bar.staging_queue.busy = True

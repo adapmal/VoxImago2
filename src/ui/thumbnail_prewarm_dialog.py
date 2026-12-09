@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from html import escape
 from PyQt6.QtCore import QThread, QTimer
 from PyQt6.QtWidgets import (
     QCheckBox,
@@ -52,6 +53,7 @@ class ThumbnailPrewarmDialog(QDialog):
         self._worker: FolderThumbnailPrewarmWorker | FolderLinkValidationWorker | None = None
         self._running = False
         self._close_after_cancel = False
+        self._maintenance_owner = None
 
         folder_name = os.path.basename(self.folder_path) or self.folder_path
         self.setWindowTitle(f'Preparar miniaturas — {folder_name}')
@@ -121,10 +123,11 @@ class ThumbnailPrewarmDialog(QDialog):
 
         buttons = QHBoxLayout()
         self.start_btn = QPushButton('⚡ Iniciar preparação')
-        self.validate_btn = QPushButton('🔐 Validar vínculos (só metadados)')
+        self.validate_btn = QPushButton('🔧 Reparar catálogo e vínculos')
         self.validate_btn.setToolTip(
-            'Confere nome, tamanho e hierarquia dos vínculos desta pasta no Google Drive '
-            'sem abrir nem baixar nenhum arquivo original, mantendo ambiguidades bloqueadas.'
+            'Cria backup, inclui no catálogo os itens ausentes da pasta e valida vínculos '
+            'por nome, tamanho e hierarquia no Drive. Não baixa originais, não muda a nuvem '
+            'e mantém ambiguidades bloqueadas.'
         )
         self.validate_btn.setEnabled(bool(self.drive_service and self.db_name))
         self.cancel_btn = QPushButton('Cancelar')
@@ -235,10 +238,37 @@ class ThumbnailPrewarmDialog(QDialog):
         except Exception:
             drive_id = None
 
+        answer = QMessageBox.question(
+            self, 'Reparar catálogo desta pasta?',
+            f'Pasta: {self.folder_path}\n'
+            f'Incluir subpastas: {"Sim" if self.subfolders_cb.isChecked() else "Não"}\n\n'
+            'Será criado um backup local do banco. O reparo inclui entradas ausentes e '
+            'preenche apenas vínculos comprovados por metadados consultados ao vivo no Drive.\n'
+            'Não exclui registros, não altera arquivos na nuvem e não baixa originais. '
+            'Miniaturas e rotações existentes são preservadas.\n\n'
+            'As etapas são separadas: se cancelar depois da indexação, as entradas já '
+            'incluídas permanecem. A validação não confirmada é revertida. Continuar?',
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        owner = self.parentWidget()
+        if owner is not None and hasattr(owner, 'begin_maintenance_operation'):
+            if not owner.begin_maintenance_operation():
+                return
+            self._maintenance_owner = owner
+
+        try:
+            self._launch_link_validation_worker(scan_roots, drive_id)
+        except Exception as exc:
+            self._on_failed(str(exc))
+
+    def _launch_link_validation_worker(self, scan_roots, drive_id):
         self._close_after_cancel = False
         self._set_running_ui(True)
         self.progress_bar.setRange(0, 0)
-        self.status_label.setText('Validando vínculos da pasta por metadados (sem baixar originais)...')
+        self.status_label.setText('Preparando backup e reparo desta pasta (sem baixar originais)...')
 
         api_lk = getattr(self.thumbnail_service, '_api_lock', None)
         self._thread = QThread(self)
@@ -250,6 +280,7 @@ class ThumbnailPrewarmDialog(QDialog):
             drive_id=drive_id,
             include_subfolders=self.subfolders_cb.isChecked(),
             api_lock=api_lk,
+            repair_catalog=True,
         )
         self._worker.moveToThread(self._thread)
         self._thread.started.connect(self._worker.run)
@@ -278,12 +309,31 @@ class ThumbnailPrewarmDialog(QDialog):
             except Exception:
                 pass
 
-        if payload.get('cancelled'):
-            self.status_label.setText('Validação de vínculos cancelada (nenhuma gravação foi aplicada).')
+        indexed = payload.get('index_summary') or {}
+        inserted = int(indexed.get('inserted_files', 0)) + int(indexed.get('inserted_folders', 0))
+        index_text = (
+            f'• Entradas incluídas no catálogo: <b>{inserted:,}</b> '
+            f'(arquivos: {int(indexed.get("inserted_files", 0)):,}; '
+            f'pastas: {int(indexed.get("inserted_folders", 0)):,})<br>'
+            f'• Erros de leitura da pasta: <b>{int(indexed.get("read_errors", 0)):,}</b><br>'
+            f'• Backup local: {escape(str(payload.get("backup_path") or "não criado"))}<br>'
+        ) if ('index_summary' in payload or payload.get('backup_path')) else ''
+        for issue in indexed.get('read_error_details', ()):
+            index_text += f'&nbsp;&nbsp;– {escape(str(issue.get("path", "")))}: {escape(str(issue.get("error", "")))}<br>'
+        if payload.get('cancelled') or payload.get('error'):
+            state = 'Reparo cancelado.' if payload.get('cancelled') else f'Reparo interrompido: {payload["error"]}'
+            detail = (f' {inserted:,} entrada(s) já incluída(s) foram preservadas.' if inserted
+                      else ' Nenhuma alteração do reparo foi aplicada ao catálogo.')
+            self.status_label.setText(state + detail + ' Nenhuma nova validação foi confirmada.')
+            self.counters_label.setText(index_text)
         else:
             summary = payload.get('summary') or {}
             applied_counts = payload.get('applied_counts') or {}
             validated = int(applied_counts.get('validated', 0) or 0)
+            linked_new = int(payload.get('linked_count', 0) or 0)
+            validated_existing = int(
+                payload.get('validated_existing_count', max(0, validated - linked_new)) or 0
+            )
             already = int(summary.get('already_validated', 0) or 0)
             blocked = int(summary.get('blocked', 0) or 0)
             reasons = summary.get('blocked_by_reason') or {}
@@ -293,7 +343,8 @@ class ThumbnailPrewarmDialog(QDialog):
                     k: int(v) for k, v in applied_counts.items()
                     if k != 'validated' and int(v or 0) > 0
                 }
-            skipped_total = sum(int(v or 0) for v in skipped_by_reason.values())
+            skipped_total = max(int(payload.get('skipped_total', 0) or 0),
+                                sum(int(v or 0) for v in skipped_by_reason.values()))
 
             skipped_lines = ''.join(
                 f'<br>&nbsp;&nbsp;– {k}: <b>{int(v):,}</b>'
@@ -307,12 +358,14 @@ class ThumbnailPrewarmDialog(QDialog):
             )
             self.counters_label.setText(
                 f'<b>Validação por metadados (sem leitura de originais):</b><br>'
-                f'• Novos vínculos validados: <b>{validated:,}</b><br>'
+                + index_text +
+                f'• Novos vínculos descobertos e validados: <b>{linked_new:,}</b><br>'
+                f'• Vínculos existentes validados: <b>{validated_existing:,}</b><br>'
                 f'• Já validados anteriormente: <b>{already:,}</b><br>'
                 f'• Pulados na revalidação antes de gravar: <b>{skipped_total:,}</b>{skipped_lines}<br>'
                 f'• Mantidos bloqueados na análise: <b>{blocked:,}</b>{reason_lines}'
             )
-            has_pending = (blocked > 0) or (skipped_total > 0)
+            has_pending = (blocked > 0) or (skipped_total > 0) or bool(indexed.get('read_errors'))
             if validated > 0 and has_pending:
                 self.status_label.setText(
                     f'Validação concluída com pendências: {validated:,} vínculo(s) validado(s), '
@@ -341,7 +394,7 @@ class ThumbnailPrewarmDialog(QDialog):
     def _cancel(self) -> None:
         if self._worker is not None:
             self.cancel_btn.setEnabled(False)
-            self.status_label.setText('Cancelando... preservando miniaturas já concluídas.')
+            self.status_label.setText('Cancelando... aguardando o fim seguro da etapa atual.')
             self._worker.cancel()
 
     def _cleanup_thread(self) -> bool:
@@ -355,6 +408,13 @@ class ThumbnailPrewarmDialog(QDialog):
         self._thread = None
         self._worker = None
         self._set_running_ui(False)
+        owner, self._maintenance_owner = self._maintenance_owner, None
+        if owner is not None:
+            try:
+                if getattr(owner, 'search_engine', None) is not None:
+                    owner.search_engine.clear_cache()
+            finally:
+                owner.end_maintenance_operation()
         return True
 
     def _on_progress(self, stats: dict, message: str) -> None:
@@ -383,15 +443,16 @@ class ThumbnailPrewarmDialog(QDialog):
             )
         else:
             unvalidated = int(stats.get('blocked_unvalidated_link', 0) or 0)
+            missing_link = int(stats.get('blocked_missing_drive_link', 0) or 0)
             has_pending = (
                 int(stats.get('unavailable_online_only', 0) or 0) > 0
                 or int(stats.get('failed', 0) or 0) > 0
             )
-            if has_pending and unvalidated > 0:
+            if has_pending and (unvalidated + missing_link) > 0:
                 self.status_label.setText(
-                    f'Preparação concluída com pendências: {unvalidated:,} item(ns) bloqueado(s) '
-                    'porque o vínculo com o Drive ainda não foi validado. '
-                    'Use "Validar vínculos (só metadados)" para liberar as prévias sem baixar originais.'
+                    f'Preparação concluída com pendências: {unvalidated + missing_link:,} item(ns) '
+                    'sem vínculo com o Drive ou cujo vínculo ainda não foi validado. '
+                    'Use "Reparar catálogo e vínculos" para liberar as prévias sem baixar originais.'
                 )
             elif has_pending:
                 self.status_label.setText(

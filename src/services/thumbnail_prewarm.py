@@ -23,7 +23,10 @@ from src.services.drive_link_validator import (
     MetadataValidationCancelled,
     analyze_metadata_link_validations,
     apply_metadata_link_validations,
+    extract_local_rel_parts,
+    index_local_folder_entries,
 )
+from src.services.snapshot_management import local_backup
 from src.services.thumbnail_service import (
     PRIORITY_PREWARM,
     THUMBNAIL_MODE_AUTO,
@@ -38,7 +41,7 @@ from src.services.thumbnail_service import (
     resolve_thumbnail_for_item,
 )
 from src.ui.thumbnails import ThumbnailCache
-from src.utils.exif_utils import classify_media_residency
+from src.utils.exif_utils import classify_media_residency, strip_win_long_path_prefix, win_long_path
 
 
 @dataclass
@@ -140,15 +143,15 @@ def collect_folder_thumbnail_items(
                 except Exception:
                     pass
 
-    # 2. Complementar com arquivos existentes na pasta ainda nao presentes no SQLite (somente scandir/stat).
-    if os.path.isdir(abs_folder):
-        stack = [abs_folder]
+    # 2. Complementar com arquivos existentes na pasta ainda nao presentes no SQLite (somente scandir/stat, suporta MAX_PATH).
+    if os.path.isdir(win_long_path(abs_folder)):
+        stack = [strip_win_long_path_prefix(abs_folder)]
         while stack:
             if cancel_check and cancel_check():
                 break
             cur_dir = stack.pop(0)
             try:
-                with os.scandir(cur_dir) as it:
+                with os.scandir(win_long_path(cur_dir)) as it:
                     entries = list(it)
             except OSError:
                 continue
@@ -156,23 +159,24 @@ def collect_folder_thumbnail_items(
             for entry in entries:
                 if cancel_check and cancel_check():
                     break
+                clean_entry_path = strip_win_long_path_prefix(entry.path)
                 try:
                     if entry.is_dir(follow_symlinks=False):
                         if include_subfolders:
-                            stack.append(entry.path)
+                            stack.append(clean_entry_path)
                         continue
                     if not entry.is_file(follow_symlinks=False):
                         continue
                 except OSError:
                     continue
-                np = _norm_path(entry.path)
+                np = _norm_path(clean_entry_path)
                 if np in by_norm_path:
                     continue
                 try:
                     st = entry.stat(follow_symlinks=False)
                 except OSError:
                     continue
-                canon_entry = to_canonical_id(entry.path)
+                canon_entry = to_canonical_id(clean_entry_path)
                 item = {
                     'id': canon_entry,
                     'file_id': canon_entry,
@@ -554,6 +558,7 @@ class FolderLinkValidationWorker(QObject):
         drive_id: str | None = None,
         include_subfolders: bool = False,
         api_lock: threading.Lock | None = None,
+        repair_catalog: bool = False,
     ):
         super().__init__()
         self.folder_path = folder_path
@@ -563,6 +568,7 @@ class FolderLinkValidationWorker(QObject):
         self.drive_id = drive_id
         self.include_subfolders = bool(include_subfolders)
         self.api_lock = api_lock
+        self.repair_catalog = repair_catalog
         self._cancel_event = threading.Event()
 
     def cancel(self) -> None:
@@ -572,7 +578,33 @@ class FolderLinkValidationWorker(QObject):
         return self._cancel_event.is_set()
 
     def run(self) -> None:
+        result = {'cancelled': False, 'summary': {}, 'applied_counts': {},
+                  'index_summary': {}, 'backup_path': '', 'skipped_total': 0,
+                  'skipped_by_reason': {}}
         try:
+            if self.is_cancelled():
+                raise MetadataValidationCancelled()
+            if self.repair_catalog:
+                # Validar o escopo antes de qualquer acesso ao disco da pasta.
+                if not self.drive_id or extract_local_rel_parts(self.folder_path, self.scan_roots) is None:
+                    raise ValueError('Pasta fora da raiz configurada ou Drive nao configurado. Reparo bloqueado.')
+                self.progress.emit(0, 0, 'Criando backup consistente do catálogo local...')
+                result['backup_path'] = local_backup(self.db_name)
+                if not result['backup_path']:
+                    raise RuntimeError('Backup não confirmado; nenhuma alteração autorizada.')
+                if self.is_cancelled():
+                    raise MetadataValidationCancelled()
+                self.progress.emit(0, 0, 'Incluindo entradas ausentes desta pasta (sem abrir originais)...')
+                result['index_summary'] = index_local_folder_entries(
+                    db_name=self.db_name, folder_path=self.folder_path,
+                    include_subfolders=self.include_subfolders,
+                    cancel_check=self.is_cancelled,
+                    progress_callback=lambda n, name: self.progress.emit(
+                        0, 0, f'Conferindo catálogo: {n:,} arquivos — {name}'),
+                )
+                if result['index_summary'].get('read_errors'):
+                    raise RuntimeError('Leitura da pasta incompleta. Entradas já incluídas foram preservadas; '
+                                       'corrija o acesso à pasta e repita o reparo antes de validar os vínculos.')
             self.progress.emit(0, 0, 'Consultando metadados dos vínculos no Google Drive (sem baixar originais)...')
             adapter = GoogleApiClientAdapter(
                 self.service,
@@ -591,12 +623,13 @@ class FolderLinkValidationWorker(QObject):
                 expected_drive_id=self.drive_id,
                 folder_path=self.folder_path,
                 include_subfolders=self.include_subfolders,
+                discover_missing_links=True,
                 cancel_check=self.is_cancelled,
                 progress_callback=_on_prog,
             )
+            result['summary'] = plan.get('summary', {})
             if self.is_cancelled():
-                self.finished.emit({'cancelled': True, 'summary': plan.get('summary', {}), 'applied_counts': {}})
-                return
+                raise MetadataValidationCancelled()
 
             def _on_apply_prog(idx: int, total: int, name: str) -> None:
                 if idx == 1 or idx % 5 == 0 or idx == total:
@@ -610,15 +643,23 @@ class FolderLinkValidationWorker(QObject):
                 cancel_check=self.is_cancelled,
                 progress_callback=_on_apply_prog,
             )
-            self.finished.emit({
+            result.update({
                 'cancelled': False,
                 'summary': plan.get('summary', {}),
                 'applied_counts': applied.get('counts', {}),
+                'linked_count': int(applied.get('linked_count', 0) or 0),
+                'validated_existing_count': int(applied.get('validated_existing_count', 0) or 0),
                 'skipped_total': int(applied.get('skipped_total', 0) or 0),
                 'skipped_by_reason': dict(applied.get('skipped_by_reason') or {}),
             })
+            self.finished.emit(result)
         except MetadataValidationCancelled:
-            self.finished.emit({'cancelled': True, 'summary': {}, 'applied_counts': {}, 'skipped_total': 0, 'skipped_by_reason': {}})
+            result['cancelled'] = True
+            self.finished.emit(result)
         except Exception as exc:
             logging.exception('Erro durante validacao de vinculos por metadados.')
-            self.failed.emit(str(exc))
+            if self.repair_catalog:
+                result['error'] = str(exc)
+                self.finished.emit(result)
+            else:
+                self.failed.emit(str(exc))

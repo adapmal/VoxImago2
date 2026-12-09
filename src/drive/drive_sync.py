@@ -396,7 +396,10 @@ class DriveSync(QObject):
                         'exif_date_taken': exif_ts,
                         'parentId': file.get('parents', [''])[0] if file.get('parents') else '',
                         'path': None,
-                        'webContentLink': file.get('webViewLink', ''),
+                        'webContentLink': (
+                            (file.get('webViewLink') or '').strip()
+                            or (f"https://drive.google.com/file/d/{file.get('id')}/view?usp=drivesdk" if file.get('id') else '')
+                        ),
                     }
                     processed_items_page.append(item)
                     if (idx + 1) % 100 == 0 or (idx + 1) == len(files_page):

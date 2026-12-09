@@ -1119,16 +1119,16 @@ class FileIndexer:
         if not allow_empty_override and not desc:
             # Não sobrescrever descrição existente com vazio
             self.cursor.execute(
-                f"UPDATE files SET thumbnailLink = COALESCE(?, thumbnailLink), "
-                f"webContentLink = COALESCE(?, webContentLink){exif_sql} "
+                f"UPDATE files SET thumbnailLink = COALESCE(NULLIF(?, ''), thumbnailLink), "
+                f"webContentLink = COALESCE(NULLIF(?, ''), webContentLink){exif_sql} "
                 f"WHERE file_id IN (?, ?) OR path IN (?, ?)",
                 (thumbnailLink, webContentLink, *exif_params, canon_id, raw_id, canon_id, raw_id),
             )
             updated = self.cursor.rowcount > 0
         else:
             self.cursor.execute(
-                f"UPDATE files SET description = ?, thumbnailLink = COALESCE(?, thumbnailLink), "
-                f"webContentLink = COALESCE(?, webContentLink){exif_sql} "
+                f"UPDATE files SET description = ?, thumbnailLink = COALESCE(NULLIF(?, ''), thumbnailLink), "
+                f"webContentLink = COALESCE(NULLIF(?, ''), webContentLink){exif_sql} "
                 f"WHERE file_id IN (?, ?) OR path IN (?, ?)",
                 (desc, thumbnailLink, webContentLink, *exif_params, canon_id, raw_id, canon_id, raw_id),
             )

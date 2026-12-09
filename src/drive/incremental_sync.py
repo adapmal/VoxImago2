@@ -148,7 +148,10 @@ class IncrementalSyncWorker(QObject):
                 fname = file.get('name')
                 desc = (file.get('description') or '').strip()
                 norm_desc = norm_engine.normalize_text(desc)
-                wlink = file.get('webViewLink', '')
+                wlink = (
+                    (file.get('webViewLink') or '').strip()
+                    or (f"https://drive.google.com/file/d/{fid}/view?usp=drivesdk" if fid else None)
+                )
                 tlink = (file.get('thumbnailLink') or '').strip() or None
                 parents = file.get('parents', [])
                 parent_id = parents[0] if parents else None
@@ -164,9 +167,10 @@ class IncrementalSyncWorker(QObject):
                 drive_exif_params = (exif_ts, exif_ts, mod_time) if exif_ts is not None else (mod_time,)
 
                 # 1. Atualizar registro no banco onde file_id = fid (drive) com proteção de descrição vazia (F8)
+                #    e sem jamais sobrescrever webContentLink valido com string vazia.
                 if desc:
                     local_indexer.cursor.execute(
-                        f"UPDATE files SET description = ?, modifiedTime = ?, webContentLink = ?{drive_exif_sql} WHERE file_id = ?",
+                        f"UPDATE files SET description = ?, modifiedTime = ?, webContentLink = COALESCE(NULLIF(?, ''), webContentLink){drive_exif_sql} WHERE file_id = ?",
                         (desc, mod_time, wlink, *drive_exif_params, fid)
                     )
                     drive_updated = (local_indexer.cursor.rowcount > 0)
@@ -176,7 +180,7 @@ class IncrementalSyncWorker(QObject):
                     )
                 else:
                     local_indexer.cursor.execute(
-                        f"UPDATE files SET modifiedTime = ?, webContentLink = COALESCE(?, webContentLink){drive_exif_sql} WHERE file_id = ?",
+                        f"UPDATE files SET modifiedTime = ?, webContentLink = COALESCE(NULLIF(?, ''), webContentLink){drive_exif_sql} WHERE file_id = ?",
                         (mod_time, wlink, *drive_exif_params, fid)
                     )
                     drive_updated = (local_indexer.cursor.rowcount > 0)
@@ -196,7 +200,8 @@ class IncrementalSyncWorker(QObject):
 
                 local_updated = False
                 if target_local_fid:
-                    if not os.path.exists(target_local_fid):
+                    from src.utils.exif_utils import win_long_path
+                    if not os.path.exists(win_long_path(target_local_fid)):
                         from src.services.path_reconciler import resolve_and_heal_local_path
                         from src.database.database import to_canonical_id
                         healed = resolve_and_heal_local_path(
@@ -223,7 +228,7 @@ class IncrementalSyncWorker(QObject):
                     local_exif_params = (exif_ts, exif_ts) if exif_ts is not None else ()
                     if desc:
                         local_indexer.cursor.execute(
-                            f"UPDATE files SET description = ?, thumbnailLink = COALESCE(?, thumbnailLink), webContentLink = ?{local_exif_sql} WHERE file_id = ?",
+                            f"UPDATE files SET description = ?, thumbnailLink = COALESCE(?, thumbnailLink), webContentLink = COALESCE(NULLIF(?, ''), webContentLink){local_exif_sql} WHERE file_id = ?",
                             (desc, tlink, wlink, *local_exif_params, target_local_fid)
                         )
                         local_indexer.cursor.execute(
@@ -232,7 +237,7 @@ class IncrementalSyncWorker(QObject):
                         )
                     else:
                         local_indexer.cursor.execute(
-                            f"UPDATE files SET thumbnailLink = COALESCE(?, thumbnailLink), webContentLink = COALESCE(?, webContentLink){local_exif_sql} WHERE file_id = ?",
+                            f"UPDATE files SET thumbnailLink = COALESCE(?, thumbnailLink), webContentLink = COALESCE(NULLIF(?, ''), webContentLink){local_exif_sql} WHERE file_id = ?",
                             (tlink, wlink, *local_exif_params, target_local_fid)
                         )
                     local_updated = True

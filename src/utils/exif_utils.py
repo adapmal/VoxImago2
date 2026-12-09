@@ -98,6 +98,61 @@ def strip_win_long_path_prefix(file_path: str | None) -> str:
     return raw
 
 
+class WalkCancelledError(RuntimeError):
+    """Cancelamento explicito da varredura de diretorios (impede tratar arvore parcial como completa)."""
+
+
+def walk_long_path(top_dir: str, *, cancel_check=None, onerror=None, raise_on_cancel: bool = True):
+    """Percorre diretorios recursivamente suportando caminhos >260 chars no Windows (MAX_PATH).
+
+    Usa somente ``os.scandir(win_long_path(...))`` (nunca abre arquivos originais) e
+    devolve ``(clean_root, dir_names, file_names)`` com caminhos limpos (sem prefixo ``\\\\?\\``).
+    Modificacoes in-place em ``dir_names`` (ex.: ``dir_names[:] = []``) podam a descida.
+
+    - Se ``cancel_check()`` retornar True e ``raise_on_cancel=True`` (padrao), lanca
+      ``WalkCancelledError`` para evitar que chamadores tratem uma varredura parcial como concluida.
+    - Se ocorrer ``OSError`` na leitura de um diretorio, invoca ``onerror(clean_dir, exc)`` quando fornecido.
+    """
+    if not top_dir:
+        return
+    clean_top = strip_win_long_path_prefix(ntpath.normpath(str(top_dir)))
+    stack = [clean_top]
+    while stack:
+        if cancel_check and cancel_check():
+            if raise_on_cancel:
+                raise WalkCancelledError('Varredura de diretorios cancelada pelo usuario.')
+            return
+        cur_clean = stack.pop()
+        scan_target = win_long_path(cur_clean)
+        dir_names: list[str] = []
+        file_names: list[str] = []
+        try:
+            with os.scandir(scan_target) as it:
+                for entry in it:
+                    if cancel_check and cancel_check():
+                        if raise_on_cancel:
+                            raise WalkCancelledError('Varredura de diretorios cancelada pelo usuario.')
+                        return
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            dir_names.append(entry.name)
+                        elif entry.is_file(follow_symlinks=False):
+                            file_names.append(entry.name)
+                    except OSError as entry_exc:
+                        if onerror is not None:
+                            onerror(os.path.join(cur_clean, entry.name), entry_exc)
+                        continue
+        except OSError as dir_exc:
+            if onerror is not None:
+                onerror(cur_clean, dir_exc)
+            continue
+        dir_names.sort(key=str.casefold)
+        file_names.sort(key=str.casefold)
+        yield cur_clean, dir_names, file_names
+        for dname in reversed(dir_names):
+            stack.append(os.path.join(cur_clean, dname))
+
+
 def _compressed_disk_size_windows(file_path: str) -> int | None:
     if sys.platform != 'win32':
         return None

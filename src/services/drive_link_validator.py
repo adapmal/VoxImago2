@@ -7,7 +7,8 @@ Objetivo:
 
 Regras de seguranca (fail-closed):
 - Nunca abre arquivos no disco nem calcula hashes locais.
-- Nunca altera a tabela ``files``; grava somente em ``drive_link_validation``.
+- Indexacao explicita apenas adiciona entradas ausentes em ``files``; a aplicacao
+  pode preencher vinculos vazios, junto com ``drive_link_validation`` na mesma transacao.
 - Nunca sobrescreve decisoes negativas/rejeicoes ja gravadas em ``drive_link_validation``.
 - Exige todos os criterios para aprovar ``trusted_metadata``:
   1. ``drive_id`` valido em ``webContentLink`` e unico em toda a tabela ``files`` local.
@@ -22,7 +23,7 @@ Regras de seguranca (fail-closed):
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -39,16 +40,22 @@ import urllib.parse
 import urllib.request
 from typing import Any, Callable
 
+from src.database.database import to_canonical_id
 from src.drive.link_validation import (
     LinkValidation,
     VALIDATED_LINK_STATUSES,
     ensure_validation_table,
 )
 from src.drive.match import extract_drive_file_id
-from src.utils.exif_utils import strip_win_long_path_prefix
+from src.utils.exif_utils import WalkCancelledError, strip_win_long_path_prefix, walk_long_path, win_long_path
 
 
 FOLDER_MIME = 'application/vnd.google-apps.folder'
+_LOCAL_FOLDER_MIMES = frozenset({'folder', 'application/vnd.google-apps.folder', 'directory'})
+
+
+def _default_drive_web_link(drive_id: str) -> str:
+    return f'https://drive.google.com/file/d/{drive_id}/view?usp=drivesdk'
 
 
 class MetadataValidationCancelled(RuntimeError):
@@ -110,6 +117,8 @@ def extract_local_rel_parts(local_path: str, scan_roots: tuple[str, ...] | list[
     for root in scan_roots:
         norm_root = ntpath.normpath(strip_win_long_path_prefix(str(root))).rstrip('\\/')
         fold_root = _path_fold(norm_root)
+        if fold_local == fold_root:
+            return ()
         if fold_local.startswith(fold_root + '\\') or fold_local.startswith(fold_root + '/'):
             matched.append((len(fold_root), fold_root))
     if not matched:
@@ -168,6 +177,37 @@ class GoogleApiClientAdapter:
             raise
         except Exception:
             return ''
+
+    def list_children_items(self, parent_id: str, drive_id: str | None = None) -> list[dict[str, Any]]:
+        items: list[dict[str, Any]] = []
+        escaped = str(parent_id).replace('\\', '\\\\').replace("'", "\\'")
+        page_token = None
+        while True:
+            self._check_cancelled()
+            kw: dict[str, Any] = {
+                'supportsAllDrives': True,
+                'includeItemsFromAllDrives': True,
+                'q': f"'{escaped}' in parents and trashed = false",
+                'pageSize': 1000,
+                'fields': (
+                    'nextPageToken,files(id,name,size,mimeType,parents,driveId,'
+                    'trashed,md5Checksum,hasThumbnail,thumbnailLink,webViewLink)'
+                ),
+            }
+            if drive_id:
+                kw['corpora'] = 'drive'
+                kw['driveId'] = drive_id
+            if page_token:
+                kw['pageToken'] = page_token
+            with self.api_lock:
+                resp = self.service.files().list(**kw).execute()
+            for item in resp.get('files', ()):
+                if isinstance(item, dict):
+                    items.append(item)
+            page_token = resp.get('nextPageToken')
+            if not page_token:
+                break
+        return items
 
     def list_children_names(self, parent_id: str, drive_id: str | None = None) -> list[str]:
         names: list[str] = []
@@ -275,6 +315,38 @@ class OAuthTokenHttpAdapter:
         except Exception:
             return ''
 
+    def list_children_items(self, parent_id: str, drive_id: str | None = None) -> list[dict[str, Any]]:
+        items: list[dict[str, Any]] = []
+        escaped = str(parent_id).replace('\\', '\\\\').replace("'", "\\'")
+        page_token = None
+        while True:
+            if self.cancel_check():
+                raise MetadataValidationCancelled('Validacao cancelada pelo usuario.')
+            params: dict[str, str] = {
+                'supportsAllDrives': 'true',
+                'includeItemsFromAllDrives': 'true',
+                'q': f"'{escaped}' in parents and trashed = false",
+                'pageSize': '1000',
+                'fields': (
+                    'nextPageToken,files(id,name,size,mimeType,parents,driveId,'
+                    'trashed,md5Checksum,hasThumbnail,thumbnailLink,webViewLink)'
+                ),
+            }
+            if drive_id:
+                params['corpora'] = 'drive'
+                params['driveId'] = drive_id
+            if page_token:
+                params['pageToken'] = page_token
+            url = 'https://www.googleapis.com/drive/v3/files?' + urllib.parse.urlencode(params)
+            resp = self._api_get(url) or {}
+            for item in resp.get('files', ()):
+                if isinstance(item, dict):
+                    items.append(item)
+            page_token = resp.get('nextPageToken')
+            if not page_token:
+                break
+        return items
+
     def list_children_names(self, parent_id: str, drive_id: str | None = None) -> list[str]:
         names: list[str] = []
         escaped = str(parent_id).replace('\\', '\\\\').replace("'", "\\'")
@@ -320,6 +392,10 @@ class MetadataValidationDecision:
     hierarchy_score: int = 0
     has_thumbnail: bool = False
     details: str = ''
+    action: str = 'validate_existing_link'  # validate_existing_link | link_and_validate
+    proposed_web_link: str = ''
+    prev_validation_drive_id: str = ''
+    prev_validation_status: str = ''
 
 
 def _compute_plan_sha256(body: dict[str, Any]) -> str:
@@ -604,6 +680,411 @@ def _verify_remote_item_metadata(
     )
 
 
+def index_local_folder_entries(
+    *,
+    db_name: str,
+    folder_path: str,
+    include_subfolders: bool = True,
+    dry_run: bool = False,
+    cancel_check: Callable[[], bool] | None = None,
+    progress_callback: Callable[[int, str], None] | None = None,
+) -> dict[str, Any]:
+    """Indexa entradas locais ausentes de uma pasta (suportando MAX_PATH >260 chars, sem abrir originais).
+
+    Garantias:
+    - Usa apenas ``scandir``/``stat`` via ``win_long_path`` (nunca abre nem hidrata midias).
+    - Grava caminhos limpos (sem prefixo ``\\\\?\\``) e apenas ADICIONA itens ainda ausentes
+      em ``files`` (nunca altera, sobrescreve nem remove registros existentes).
+    - Em modo escrita (``dry_run=False``), executa tudo em transacao ``BEGIN IMMEDIATE``
+      com rollback atomico em caso de cancelamento.
+    """
+    import mimetypes
+    from src.database.search import SearchEngine
+    from src.drive.match import normalize_aggressive
+    from src.utils.date_sorting import compute_sort_date, extract_root_year_from_path
+
+    cancel = cancel_check or (lambda: False)
+    db_abs = str(Path(db_name).resolve())
+    if not Path(db_abs).is_file():
+        raise FileNotFoundError(f'Banco nao encontrado: {db_abs}')
+
+    clean_root = strip_win_long_path_prefix(ntpath.normpath(os.path.abspath(folder_path)))
+    if ntpath.splitdrive(clean_root)[0].upper() == 'O:':
+        raise ValueError('A unidade O: esta excluida das operacoes locais.')
+    if cancel():
+        raise MetadataValidationCancelled('Indexacao local cancelada pelo usuario.')
+    if not os.path.isdir(win_long_path(clean_root)):
+        raise FileNotFoundError(f'Pasta local nao encontrada: {clean_root}')
+
+    # 1. Ler somente-leitura os file_id/paths ja existentes para a pasta (sem segurar lock de escrita).
+    existing_ids: set[str] = set()
+    norm_folder = _norm_path(clean_root).rstrip('\\/')
+    like_prefix = clean_root.rstrip('\\/') + '\\' + '%'
+    ro_conn = sqlite3.connect(f'file:{db_abs}?mode=ro', uri=True, timeout=10.0)
+    try:
+        for (fid, pval) in ro_conn.execute(
+            "SELECT file_id, COALESCE(path, '') FROM files "
+            "WHERE source = 'local' AND (path LIKE ? COLLATE NOCASE OR file_id = ? OR LOWER(path) = ?)",
+            (like_prefix, norm_folder, norm_folder),
+        ).fetchall():
+            if fid:
+                existing_ids.add(_norm_path(fid))
+            if pval:
+                existing_ids.add(_norm_path(pval))
+    finally:
+        ro_conn.close()
+
+    # 2. Varrer disco via scandir/stat com suporte a MAX_PATH (sem abrir arquivos!).
+    mimetypes.add_type('video/mp2t', '.mts')
+    mimetypes.add_type('video/mp2t', '.m2ts')
+    mimetypes.add_type('video/mp2t', '.ts')
+
+    disk_folders = 0
+    disk_files = 0
+    long_path_entries = 0
+    already_in_db = 0
+    new_folders: list[dict[str, Any]] = []
+    new_files: list[dict[str, Any]] = []
+    read_errors = 0
+    read_error_details: list[dict[str, str]] = []
+    scanned = 0
+
+    def _on_walk_err(_path: str, _exc: OSError) -> None:
+        nonlocal read_errors
+        read_errors += 1
+        if len(read_error_details) < 20:
+            read_error_details.append({'path': strip_win_long_path_prefix(_path), 'error': str(_exc)})
+
+    try:
+        for cur_clean, dir_names, file_names in walk_long_path(
+            clean_root, cancel_check=cancel, onerror=_on_walk_err, raise_on_cancel=True
+        ):
+            if cancel():
+                raise MetadataValidationCancelled('Indexacao local cancelada pelo usuario.')
+            if not include_subfolders:
+                dir_names_to_record = list(dir_names)
+                dir_names[:] = []  # nao desce para subpastas
+            else:
+                dir_names_to_record = list(dir_names)
+
+            parent_canon = to_canonical_id(cur_clean)
+            for dname in dir_names_to_record:
+                if cancel():
+                    raise MetadataValidationCancelled('Indexacao local cancelada pelo usuario.')
+                full_d = os.path.join(cur_clean, dname)
+                canon_d = to_canonical_id(full_d)
+                disk_folders += 1
+                if len(full_d) > 260:
+                    long_path_entries += 1
+                if _norm_path(canon_d) in existing_ids:
+                    already_in_db += 1
+                    continue
+                try:
+                    st_d = os.stat(win_long_path(full_d))
+                except OSError as exc:
+                    _on_walk_err(full_d, exc)
+                    continue
+                new_folders.append({
+                    'file_id': canon_d,
+                    'name': dname,
+                    'path': canon_d,
+                    'mimeType': 'folder',
+                    'size': 0,
+                    'modifiedTime': int(st_d.st_mtime),
+                    'createdTime': int(st_d.st_ctime),
+                    'parentId': parent_canon,
+                    'folder_year': extract_root_year_from_path(canon_d) or 0,
+                })
+
+            for fname in file_names:
+                if cancel():
+                    raise MetadataValidationCancelled('Indexacao local cancelada pelo usuario.')
+                if fname.lower() == 'desktop.ini':
+                    continue
+                full_f = os.path.join(cur_clean, fname)
+                canon_f = to_canonical_id(full_f)
+                disk_files += 1
+                scanned += 1
+                if len(full_f) > 260:
+                    long_path_entries += 1
+                if progress_callback and (scanned == 1 or scanned % 200 == 0):
+                    progress_callback(scanned, fname)
+                if _norm_path(canon_f) in existing_ids:
+                    already_in_db += 1
+                    continue
+                try:
+                    st_f = os.stat(win_long_path(full_f))
+                except OSError as exc:
+                    _on_walk_err(full_f, exc)
+                    continue
+                mime_guess, _ = mimetypes.guess_type(fname)
+                new_files.append({
+                    'file_id': canon_f,
+                    'name': fname,
+                    'path': canon_f,
+                    'mimeType': mime_guess or 'file',
+                    'size': int(st_f.st_size),
+                    'modifiedTime': int(st_f.st_mtime),
+                    'createdTime': int(st_f.st_ctime),
+                    'parentId': parent_canon,
+                    'folder_year': extract_root_year_from_path(canon_f) or 0,
+                })
+    except WalkCancelledError as exc:
+        raise MetadataValidationCancelled('Indexacao local cancelada pelo usuario.') from exc
+
+    inserted_folders = 0
+    inserted_files = 0
+    if not dry_run and (new_folders or new_files):
+        norm_engine = SearchEngine(None)
+        conn = sqlite3.connect(db_abs, timeout=15.0, isolation_level=None)
+        tx_active = False
+        try:
+            cur = conn.cursor()
+            cur.execute('BEGIN IMMEDIATE')
+            tx_active = True
+
+            file_cols = {r[1] for r in cur.execute('PRAGMA table_info(files)').fetchall()}
+            has_norm_cols = {'name_normalized', 'name_aggressive'}.issubset(file_cols)
+            has_date_cols = {'folder_year', 'exif_date_taken', 'sort_date'}.issubset(file_cols)
+            has_exif_checked = 'exif_checked_mtime' in file_cols
+            has_search_index = bool(
+                cur.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='search_index'").fetchone()
+            )
+
+            for is_folder, batch in ((True, new_folders), (False, new_files)):
+                for item in batch:
+                    if cancel():
+                        raise MetadataValidationCancelled('Indexacao local cancelada (rollback aplicado).')
+                    fid = item['file_id']
+                    # Reconfirmar dentro da transacao que o registro ainda nao existe (nunca sobrescrever!).
+                    exists_live = cur.execute(
+                        "SELECT 1 FROM files WHERE file_id = ? OR (source = 'local' AND LOWER(path) = ?) LIMIT 1",
+                        (fid, fid),
+                    ).fetchone()
+                    if exists_live:
+                        continue
+
+                    name_norm = norm_engine.normalize_text(item['name'])
+                    name_agg = normalize_aggressive(item['name'])
+                    cols = [
+                        'file_id', 'name', 'path', 'mimeType', 'source', 'description',
+                        'thumbnailLink', 'thumbnailPath', 'size', 'modifiedTime', 'createdTime',
+                        'parentId', 'webContentLink', 'starred', 'thumbnailRotation',
+                    ]
+                    vals: list[Any] = [
+                        fid, item['name'], item['path'], item['mimeType'], 'local', '',
+                        '', '', item['size'], item['modifiedTime'], item['createdTime'],
+                        item['parentId'], None, 0, 0,
+                    ]
+                    # Manter somente colunas realmente existentes no schema do banco alvo.
+                    filtered_cols = []
+                    filtered_vals = []
+                    for c, v in zip(cols, vals):
+                        if c in file_cols:
+                            filtered_cols.append(c)
+                            filtered_vals.append(v)
+                    if has_norm_cols:
+                        filtered_cols.extend(['name_normalized', 'name_aggressive'])
+                        filtered_vals.extend([name_norm, name_agg])
+                    if has_date_cols:
+                        filtered_cols.extend(['folder_year', 'exif_date_taken', 'sort_date'])
+                        filtered_vals.extend([
+                            item['folder_year'],
+                            None,
+                            compute_sort_date(None, item['modifiedTime'], item['createdTime']),
+                        ])
+                        if has_exif_checked:
+                            filtered_cols.append('exif_checked_mtime')
+                            filtered_vals.append(None)
+
+                    ph = ', '.join('?' for _ in filtered_cols)
+                    cur.execute(
+                        f"INSERT INTO files ({', '.join(filtered_cols)}) VALUES ({ph})",
+                        filtered_vals,
+                    )
+                    if has_search_index:
+                        cur.execute("DELETE FROM search_index WHERE file_id = ?", (fid,))
+                        cur.execute(
+                            "INSERT INTO search_index (name, description, normalized_name, normalized_description, file_id, source) "
+                            "VALUES (?, '', ?, '', ?, 'local')",
+                            (item['name'], name_norm, fid),
+                        )
+                    if is_folder:
+                        inserted_folders += 1
+                    else:
+                        inserted_files += 1
+
+            if cancel():
+                raise MetadataValidationCancelled('Indexacao local cancelada antes do commit (rollback aplicado).')
+            conn.commit()
+            tx_active = False
+        except BaseException:
+            if tx_active:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+            raise
+        finally:
+            conn.close()
+
+    return {
+        'folder_path': clean_root,
+        'include_subfolders': bool(include_subfolders),
+        'dry_run': bool(dry_run),
+        'disk_folders': disk_folders,
+        'disk_files': disk_files,
+        'long_path_entries': long_path_entries,
+        'already_in_db': already_in_db,
+        'new_folders': len(new_folders),
+        'new_files': len(new_files),
+        'inserted_folders': inserted_folders,
+        'inserted_files': inserted_files,
+        'read_errors': read_errors,
+        'read_error_details': read_error_details,
+    }
+
+
+def _discover_remote_folder_subtree(
+    *,
+    adapter,
+    folder_rel_parts: tuple[str, ...],
+    expected_drive_id: str | None,
+    drive_name_fold: str,
+    include_subfolders: bool,
+    folder_cache: dict[str, dict[str, Any] | None],
+    children_count_cache: dict[str, Counter[str]],
+    cancel_check: Callable[[], bool],
+) -> dict[str, Any]:
+    """Desce da raiz do Drive ate ``folder_rel_parts`` e mapeia arquivos unicos (sem homonimos em nenhum nivel)."""
+    result: dict[str, Any] = {
+        'root_error': '',
+        'unique_files': {},        # remote_rel_fold -> item dict
+        'blocked_files': {},       # remote_rel_fold -> reason
+        'blocked_prefixes': {},    # prefix_tuple_fold -> reason
+        'folders_visited': 0,
+    }
+    if not expected_drive_id:
+        result['root_error'] = 'missing_expected_drive_id'
+        return result
+    if not hasattr(adapter, 'list_children_items'):
+        result['root_error'] = 'adapter_missing_list_children_items'
+        return result
+
+    rel_segments = list(folder_rel_parts)
+    if drive_name_fold and rel_segments and rel_segments[0] == drive_name_fold:
+        rel_segments = rel_segments[1:]
+
+    # 1. Descer a partir da raiz do Shared Drive comprovando unicidade de CADA pasta ancestral.
+    cur_parent_id = expected_drive_id
+    cur_rel_names: list[str] = []
+
+    for seg in rel_segments:
+        if cancel_check():
+            raise MetadataValidationCancelled('Descoberta remota cancelada pelo usuario.')
+        try:
+            children = adapter.list_children_items(cur_parent_id, drive_id=expected_drive_id)
+        except MetadataValidationCancelled:
+            raise
+        except Exception:
+            result['root_error'] = 'api_error'
+            return result
+
+        name_counts = Counter(_path_fold(ch.get('name', '')) for ch in children if ch.get('name'))
+        children_count_cache[cur_parent_id] = name_counts
+        if name_counts[seg] == 0:
+            result['root_error'] = 'remote_folder_not_found'
+            return result
+        if name_counts[seg] > 1:
+            result['root_error'] = 'homonymous_ancestor_folder'
+            return result
+
+        matched = [ch for ch in children if _path_fold(ch.get('name', '')) == seg][0]
+        if matched.get('trashed'):
+            result['root_error'] = 'trashed_ancestor_folder'
+            return result
+        if matched.get('mimeType') != FOLDER_MIME:
+            result['root_error'] = 'ancestor_not_folder'
+            return result
+        matched_id = str(matched.get('id') or '')
+        if not matched_id:
+            result['root_error'] = 'remote_folder_not_found'
+            return result
+        folder_cache[matched_id] = matched
+        cur_rel_names.append(str(matched.get('name') or seg))
+        cur_parent_id = matched_id
+
+    # 2. Percorrer a pasta alvo (e subpastas se include_subfolders) em largura (BFS), exigindo unicidade em cada nivel.
+    queue: list[tuple[str, tuple[str, ...]]] = [(cur_parent_id, tuple(cur_rel_names))]
+    visited_folders: set[str] = set()
+
+    while queue:
+        if cancel_check():
+            raise MetadataValidationCancelled('Descoberta remota cancelada pelo usuario.')
+        fid, rel_names = queue.pop(0)
+        if fid in visited_folders:
+            continue
+        visited_folders.add(fid)
+        result['folders_visited'] += 1
+        rel_fold_prefix = tuple(_path_fold(p) for p in rel_names)
+
+        try:
+            children = adapter.list_children_items(fid, drive_id=expected_drive_id)
+        except MetadataValidationCancelled:
+            raise
+        except Exception:
+            result['blocked_prefixes'][rel_fold_prefix] = 'api_error'
+            continue
+
+        name_counts = Counter(_path_fold(ch.get('name', '')) for ch in children if ch.get('name'))
+        children_count_cache[fid] = name_counts
+
+        for ch in children:
+            if cancel_check():
+                raise MetadataValidationCancelled('Descoberta remota cancelada pelo usuario.')
+            if ch.get('trashed'):
+                continue
+            ch_id = str(ch.get('id') or '')
+            ch_name = str(ch.get('name') or '')
+            if not ch_id or not ch_name:
+                continue
+            ch_fold = _path_fold(ch_name)
+            ch_rel_names = (*rel_names, ch_name)
+            ch_rel_fold = (*rel_fold_prefix, ch_fold)
+
+            if ch.get('mimeType') == FOLDER_MIME:
+                if not include_subfolders:
+                    continue
+                if name_counts[ch_fold] != 1:
+                    result['blocked_prefixes'][ch_rel_fold] = 'homonymous_ancestor_folder'
+                    continue
+                folder_cache[ch_id] = ch
+                queue.append((ch_id, ch_rel_names))
+                continue
+
+            if name_counts[ch_fold] != 1:
+                result['blocked_files'][ch_rel_fold] = 'homonymous_remote_name'
+                continue
+
+            ch_drv = str(ch.get('driveId') or '')
+            if expected_drive_id and ch_drv and ch_drv != expected_drive_id:
+                result['blocked_files'][ch_rel_fold] = 'wrong_drive'
+                continue
+
+            ch_parents = ch.get('parents') or []
+            if ch_parents and len(ch_parents) != 1:
+                result['blocked_files'][ch_rel_fold] = 'invalid_remote_parents'
+                continue
+
+            result['unique_files'][ch_rel_fold] = {
+                **ch,
+                '_remote_path_str': '/'.join(ch_rel_names),
+                '_hierarchy_score': len(ch_rel_fold),
+            }
+
+    return result
+
+
 def analyze_metadata_link_validations(
     *,
     db_name: str,
@@ -615,10 +1096,17 @@ def analyze_metadata_link_validations(
     include_subfolders: bool = False,
     limit: int = 0,
     only_unvalidated: bool = True,
+    discover_missing_links: bool = False,
     cancel_check: Callable[[], bool] | None = None,
     progress_callback: Callable[[int, int, str], None] | None = None,
 ) -> dict[str, Any]:
-    """Analisa vinculos locais via metadados do Drive (somente leitura no banco, ZERO leitura de midia)."""
+    """Analisa vinculos locais via metadados do Drive (somente leitura no banco, ZERO leitura de midia).
+
+    Quando ``discover_missing_links=True`` e ``folder_path`` e informado, tambem consulta os
+    metadados da pasta (e subpastas) no Drive para propor associacoes seguras (``link_and_validate``)
+    para arquivos locais com ``webContentLink`` vazio, exigindo unicidade de todas as pastas
+    ancestrais, arquivo folha sem homonimos, nome exato, tamanho identico e unicidade global no banco.
+    """
     cancel = cancel_check or (lambda: False)
     db_abs = str(Path(db_name).resolve())
     if not Path(db_abs).is_file():
@@ -636,7 +1124,8 @@ def analyze_metadata_link_validations(
         all_local_rows = cur.execute(
             """
             SELECT file_id, COALESCE(name, ''), COALESCE(path, ''),
-                   COALESCE(size, 0), COALESCE(webContentLink, '')
+                   COALESCE(size, 0), COALESCE(webContentLink, ''),
+                   COALESCE(LOWER(mimeType), '')
             FROM files
             WHERE source = 'local' AND path IS NOT NULL AND path != ''
             ORDER BY path COLLATE NOCASE
@@ -648,6 +1137,8 @@ def analyze_metadata_link_validations(
             did = extract_drive_file_id(row[4] or '') or ''
             if did:
                 drive_id_counts[did] += 1
+            if row[5] in _LOCAL_FOLDER_MIMES:
+                continue
             all_records.append({
                 'file_id': str(row[0] or ''),
                 'name': str(row[1] or '') or ntpath.basename(str(row[2] or '')),
@@ -723,6 +1214,45 @@ def analyze_metadata_link_validations(
 
     folder_cache: dict[str, dict[str, Any] | None] = {}
     children_count_cache: dict[str, Counter[str]] = {}
+
+    # 5. Se discover_missing_links=True e ha itens sem webContentLink na pasta, mapear a subarvore remota da pasta.
+    discovered: dict[str, Any] | None = None
+    has_missing_links = any(not rec['drive_id'] for rec in to_inspect)
+    if discover_missing_links and has_missing_links and folder_path:
+        folder_rel = extract_local_rel_parts(folder_path, roots)
+        if folder_rel is not None:
+            discovered = _discover_remote_folder_subtree(
+                adapter=adapter,
+                folder_rel_parts=folder_rel,
+                expected_drive_id=expected_drive_id,
+                drive_name_fold=drive_name_fold,
+                include_subfolders=include_subfolders,
+                folder_cache=folder_cache,
+                children_count_cache=children_count_cache,
+                cancel_check=cancel,
+            )
+
+    def _lookup_discovered_for_rel(local_rel: tuple[str, ...]) -> tuple[dict[str, Any] | None, str]:
+        if discovered is None:
+            return None, 'missing_drive_link'
+        if discovered.get('root_error'):
+            return None, str(discovered['root_error'])
+        rel_key = local_rel
+        if drive_name_fold and rel_key and rel_key[0] == drive_name_fold:
+            rel_key = rel_key[1:]
+        # Verificar se algum prefixo ancestral da subpasta foi bloqueado (ex.: subpasta homonima)
+        for prefix_len in range(1, len(rel_key)):
+            pref = rel_key[:prefix_len]
+            if pref in discovered['blocked_prefixes']:
+                return None, str(discovered['blocked_prefixes'][pref])
+        if rel_key in discovered['blocked_files']:
+            return None, str(discovered['blocked_files'][rel_key])
+        found = discovered['unique_files'].get(rel_key)
+        if found is None:
+            return None, 'remote_not_found_by_path'
+        return found, ''
+
+    provisional_decisions: list[MetadataValidationDecision] = []
     total = len(to_inspect)
 
     for idx, rec in enumerate(to_inspect, 1):
@@ -733,25 +1263,215 @@ def analyze_metadata_link_validations(
 
         fid = rec['file_id']
         did = rec['drive_id']
+        prev = existing_val.get(fid)
+
         if not did:
-            decisions.append(MetadataValidationDecision(
-                fid, rec['name'], rec['path'], rec['size'], '',
-                'blocked', 'missing_drive_link',
-                details='Arquivo local sem webContentLink com ID do Google Drive.',
+            if not discover_missing_links:
+                provisional_decisions.append(MetadataValidationDecision(
+                    fid, rec['name'], rec['path'], rec['size'], '',
+                    'blocked', 'missing_drive_link',
+                    details='Arquivo local sem webContentLink com ID do Google Drive.',
+                ))
+                continue
+
+            if rec['size'] <= 0:
+                provisional_decisions.append(MetadataValidationDecision(
+                    fid, rec['name'], rec['path'], rec['size'], '',
+                    'blocked', 'zero_local_size',
+                    details='Tamanho local ausente ou zero impede descobrir vinculo com seguranca.',
+                ))
+                continue
+
+            local_rel = extract_local_rel_parts(rec['path'], roots)
+            if local_rel is None:
+                provisional_decisions.append(MetadataValidationDecision(
+                    fid, rec['name'], rec['path'], rec['size'], '',
+                    'blocked', 'outside_scan_root',
+                    details='Caminho local fora das raizes configuradas (scan_roots).',
+                ))
+                continue
+
+            # Caso especial: existe registro previo em drive_link_validation com webContentLink vazio -> usar como candidato a conferir!
+            if prev is not None:
+                if prev.status not in VALIDATED_LINK_STATUSES:
+                    provisional_decisions.append(MetadataValidationDecision(
+                        fid, rec['name'], rec['path'], rec['size'], prev.drive_id,
+                        'blocked', 'existing_rejection_preserved',
+                        details=f'Decisao anterior bloqueante preservada ({prev.status}).',
+                    ))
+                    continue
+
+                cand_did = str(prev.drive_id or '').strip()
+                if not cand_did:
+                    provisional_decisions.append(MetadataValidationDecision(
+                        fid, rec['name'], rec['path'], rec['size'], '',
+                        'blocked', 'invalid_previous_validation',
+                        details='Validacao previa sem drive_id utilizavel.',
+                    ))
+                    continue
+
+                if drive_id_counts[cand_did] > 0:
+                    provisional_decisions.append(MetadataValidationDecision(
+                        fid, rec['name'], rec['path'], rec['size'], cand_did,
+                        'blocked', 'duplicate_drive_id_in_local_db',
+                        details=f'Candidato {cand_did} ja esta vinculado a outro registro local em files.',
+                    ))
+                    continue
+
+                disc_item, disc_err = _lookup_discovered_for_rel(local_rel)
+                if disc_item is not None and str(disc_item.get('id') or '') != cand_did:
+                    provisional_decisions.append(MetadataValidationDecision(
+                        fid, rec['name'], rec['path'], rec['size'], cand_did,
+                        'blocked', 'existing_validation_drive_id_mismatch',
+                        details=(
+                            f'drive_id da validacao previa ({cand_did}) diverge do arquivo encontrado '
+                            f'no caminho do Drive ({disc_item.get("id")}); bloqueado para revisao.'
+                        ),
+                    ))
+                    continue
+
+                ver = _verify_remote_item_metadata(
+                    local_file_id=fid,
+                    local_name=rec['name'],
+                    local_path=rec['path'],
+                    local_size=rec['size'],
+                    drive_id=cand_did,
+                    local_rel=local_rel,
+                    adapter=adapter,
+                    expected_drive_id=expected_drive_id,
+                    drive_name_fold=drive_name_fold,
+                    folder_cache=folder_cache,
+                    children_count_cache=children_count_cache,
+                    cancel_check=cancel,
+                )
+                if ver.decision != 'eligible_trusted_metadata':
+                    provisional_decisions.append(ver)
+                    continue
+
+                wlink_prop = (
+                    (disc_item.get('webViewLink') or '').strip() if disc_item else ''
+                ) or _default_drive_web_link(cand_did)
+                provisional_decisions.append(MetadataValidationDecision(
+                    local_file_id=ver.local_file_id,
+                    local_name=ver.local_name,
+                    local_path=ver.local_path,
+                    local_size=ver.local_size,
+                    drive_id=cand_did,
+                    decision='eligible_trusted_metadata',
+                    reason='restored_from_verified_candidate',
+                    remote_name=ver.remote_name,
+                    remote_size=ver.remote_size,
+                    remote_md5=ver.remote_md5,
+                    remote_path=ver.remote_path,
+                    hierarchy_score=ver.hierarchy_score,
+                    has_thumbnail=ver.has_thumbnail,
+                    details='Candidato de validacao previa conferido ao vivo no Drive (hierarquia unica, nome e tamanho coerentes); link ausente sera restaurado.',
+                    action='link_and_validate',
+                    proposed_web_link=wlink_prop,
+                    prev_validation_drive_id=prev.drive_id,
+                    prev_validation_status=prev.status,
+                ))
+                continue
+
+            # Caso geral: sem webContentLink e sem validacao previa -> descobrir exclusivamente pela hierarquia unica da pasta no Drive.
+            disc_item, disc_err = _lookup_discovered_for_rel(local_rel)
+            if disc_item is None:
+                provisional_decisions.append(MetadataValidationDecision(
+                    fid, rec['name'], rec['path'], rec['size'], '',
+                    'blocked', disc_err or 'remote_not_found_by_path',
+                    details=f'Nao foi possivel descobrir vinculo seguro pela pasta no Drive ({disc_err or "not_found"}).',
+                ))
+                continue
+
+            cand_did = str(disc_item.get('id') or '').strip()
+            rname = str(disc_item.get('name') or '')
+            rsize = _positive_int(disc_item.get('size'))
+            rmd5 = str(disc_item.get('md5Checksum') or '').lower()
+            rpath = str(disc_item.get('_remote_path_str') or '')
+            rscore = int(disc_item.get('_hierarchy_score') or 0)
+            has_thumb = bool(disc_item.get('hasThumbnail', bool(disc_item.get('thumbnailLink'))))
+
+            if not cand_did:
+                provisional_decisions.append(MetadataValidationDecision(
+                    fid, rec['name'], rec['path'], rec['size'], '',
+                    'blocked', 'remote_not_found_by_path',
+                    details='Item remoto sem ID valido.',
+                ))
+                continue
+
+            if _path_fold(rec['name']) != _path_fold(rname):
+                provisional_decisions.append(MetadataValidationDecision(
+                    fid, rec['name'], rec['path'], rec['size'], cand_did,
+                    'blocked', 'name_mismatch',
+                    remote_name=rname, remote_size=rsize, remote_md5=rmd5, remote_path=rpath,
+                    has_thumbnail=has_thumb,
+                    details=f'Nome local ({rec["name"]}) difere do Drive ({rname}).',
+                ))
+                continue
+
+            if rsize <= 0 or rec['size'] != rsize:
+                provisional_decisions.append(MetadataValidationDecision(
+                    fid, rec['name'], rec['path'], rec['size'], cand_did,
+                    'blocked', 'size_mismatch' if rsize > 0 else 'zero_remote_size',
+                    remote_name=rname, remote_size=rsize, remote_md5=rmd5, remote_path=rpath,
+                    has_thumbnail=has_thumb,
+                    details=f'Tamanho local ({rec["size"]}) difere do Drive ({rsize}).',
+                ))
+                continue
+
+            if drive_id_counts[cand_did] > 0:
+                provisional_decisions.append(MetadataValidationDecision(
+                    fid, rec['name'], rec['path'], rec['size'], cand_did,
+                    'blocked', 'duplicate_drive_id_in_local_db',
+                    remote_name=rname, remote_size=rsize, remote_md5=rmd5, remote_path=rpath,
+                    has_thumbnail=has_thumb,
+                    details=f'drive_id descoberto ({cand_did}) ja esta vinculado a outro arquivo local em files.',
+                ))
+                continue
+
+            wlink_prop = (disc_item.get('webViewLink') or '').strip() or _default_drive_web_link(cand_did)
+            provisional_decisions.append(MetadataValidationDecision(
+                local_file_id=fid,
+                local_name=rec['name'],
+                local_path=rec['path'],
+                local_size=rec['size'],
+                drive_id=cand_did,
+                decision='eligible_trusted_metadata',
+                reason='discovered_by_metadata',
+                remote_name=rname,
+                remote_size=rsize,
+                remote_md5=rmd5,
+                remote_path=rpath,
+                hierarchy_score=rscore,
+                has_thumbnail=has_thumb,
+                details='Vinculo descoberto por metadados da pasta no Drive: raiz, hierarquia completa sem homonimos, nome e tamanho identicos (sem leitura do original).',
+                action='link_and_validate',
+                proposed_web_link=wlink_prop,
             ))
             continue
 
-        prev = existing_val.get(fid)
-        if prev is not None and prev.drive_id == did and prev.status not in VALIDATED_LINK_STATUSES:
-            decisions.append(MetadataValidationDecision(
+        # Caso padrao: arquivo local ja possui webContentLink com drive_id.
+        if prev is not None and prev.status not in VALIDATED_LINK_STATUSES:
+            provisional_decisions.append(MetadataValidationDecision(
                 fid, rec['name'], rec['path'], rec['size'], did,
                 'blocked', 'existing_rejection_preserved',
-                details=f'Decisao anterior bloqueante preservada ({prev.status}).',
+                details=f'Decisao anterior bloqueante preservada ({prev.status} para {prev.drive_id}).',
+            ))
+            continue
+
+        if prev is not None and prev.drive_id != did:
+            provisional_decisions.append(MetadataValidationDecision(
+                fid, rec['name'], rec['path'], rec['size'], did,
+                'blocked', 'existing_validation_drive_id_mismatch',
+                details=(
+                    f'drive_id ja validado ({prev.drive_id}) diverge do webContentLink ({did}); '
+                    'bloqueado para revisao.'
+                ),
             ))
             continue
 
         if drive_id_counts[did] != 1:
-            decisions.append(MetadataValidationDecision(
+            provisional_decisions.append(MetadataValidationDecision(
                 fid, rec['name'], rec['path'], rec['size'], did,
                 'blocked', 'duplicate_drive_id_in_local_db',
                 details=f'Mesmo drive_id vinculado a {drive_id_counts[did]} arquivos locais.',
@@ -759,7 +1479,7 @@ def analyze_metadata_link_validations(
             continue
 
         if rec['size'] <= 0:
-            decisions.append(MetadataValidationDecision(
+            provisional_decisions.append(MetadataValidationDecision(
                 fid, rec['name'], rec['path'], rec['size'], did,
                 'blocked', 'zero_local_size',
                 details='Tamanho local ausente ou zero impede validar identidade.',
@@ -768,7 +1488,7 @@ def analyze_metadata_link_validations(
 
         local_rel = extract_local_rel_parts(rec['path'], roots)
         if local_rel is None:
-            decisions.append(MetadataValidationDecision(
+            provisional_decisions.append(MetadataValidationDecision(
                 fid, rec['name'], rec['path'], rec['size'], did,
                 'blocked', 'outside_scan_root',
                 details='Caminho local fora das raizes configuradas (scan_roots).',
@@ -789,7 +1509,38 @@ def analyze_metadata_link_validations(
             children_count_cache=children_count_cache,
             cancel_check=cancel,
         )
-        decisions.append(decision)
+        if prev is not None and decision.decision == 'eligible_trusted_metadata':
+            decision = replace(
+                decision,
+                prev_validation_drive_id=prev.drive_id,
+                prev_validation_status=prev.status,
+            )
+        provisional_decisions.append(decision)
+
+    # Garantir que nenhum drive_id descoberto no lote colida entre 2 itens elegiveis diferentes.
+    elig_drive_counts = Counter(
+        d.drive_id for d in provisional_decisions
+        if d.decision == 'eligible_trusted_metadata' and d.drive_id
+    )
+    for d in provisional_decisions:
+        if d.decision == 'eligible_trusted_metadata' and elig_drive_counts[d.drive_id] != 1:
+            decisions.append(MetadataValidationDecision(
+                local_file_id=d.local_file_id,
+                local_name=d.local_name,
+                local_path=d.local_path,
+                local_size=d.local_size,
+                drive_id=d.drive_id,
+                decision='blocked',
+                reason='duplicate_drive_id_in_batch',
+                remote_name=d.remote_name,
+                remote_size=d.remote_size,
+                remote_md5=d.remote_md5,
+                remote_path=d.remote_path,
+                has_thumbnail=d.has_thumbnail,
+                details='Mais de um arquivo local do lote apontou para o mesmo drive_id; bloqueado.',
+            ))
+        else:
+            decisions.append(d)
 
     decision_counts = Counter(d.decision for d in decisions)
     blocked_reasons = Counter(d.reason for d in decisions if d.decision == 'blocked')
@@ -801,18 +1552,22 @@ def analyze_metadata_link_validations(
         'scanned_candidates': len(to_inspect),
         'already_validated': decision_counts.get('already_validated', 0),
         'eligible_trusted_metadata': decision_counts.get('eligible_trusted_metadata', 0),
+        'eligible_validate_existing': sum(1 for d in eligible if d.get('action', 'validate_existing_link') == 'validate_existing_link'),
+        'eligible_link_and_validate': sum(1 for d in eligible if d.get('action') == 'link_and_validate'),
+        'eligible_restored_candidate': sum(1 for d in eligible if d.get('reason') == 'restored_from_verified_candidate'),
         'eligible_with_drive_thumbnail': sum(1 for d in eligible if d.get('has_thumbnail')),
         'blocked': decision_counts.get('blocked', 0),
         'blocked_by_reason': dict(blocked_reasons),
     }
     body = {
-        'version': 2,
+        'version': 3,
         'db_name': db_abs,
         'expected_drive_id': expected_drive_id or '',
         'expected_drive_name': drive_name_fold,
         'scan_roots': list(roots),
         'folder_path': folder_path or '',
         'include_subfolders': bool(include_subfolders),
+        'discover_missing_links': bool(discover_missing_links),
         'summary': summary,
         'eligible': eligible,
         'blocked': blocked,
@@ -835,7 +1590,7 @@ def apply_metadata_link_validations(
     cancel_check: Callable[[], bool] | None = None,
     progress_callback: Callable[[int, int, str], None] | None = None,
 ) -> dict[str, Any]:
-    """Revalida ao vivo Drive e SQLite e grava ``trusted_metadata`` em transacao protegida.
+    """Revalida ao vivo Drive e SQLite e grava ``trusted_metadata`` (e link ausente se ``link_and_validate``) em transacao protegida.
 
     Garantias:
     - Exige ``adapter`` para revalidar cada item no Google Drive antes de gravar
@@ -843,9 +1598,12 @@ def apply_metadata_link_validations(
       arquivos homonimos e concordancia com o plano).
     - Reconfirma unicidade global de ``drive_id`` e estado da linha em ``files``
       dentro de transacao SQLite ``BEGIN IMMEDIATE``.
+    - Para ``action == 'link_and_validate'``, grava ``files.webContentLink`` e
+      ``drive_link_validation`` juntos na mesma transacao atomica (somente se
+      ``webContentLink`` continuar vazio e ``drive_id`` nao estiver em uso por outro local).
+    - Para ``action == 'validate_existing_link'``, nunca altera a tabela ``files``.
     - Suporta cancelamento cooperativo em todas as etapas; se cancelado antes do
       commit, realiza rollback completo (zero gravacao parcial).
-    - Nunca altera a tabela ``files`` e nunca sobrescreve rejeicoes anteriores.
     """
     if adapter is None:
         raise ValueError('adapter obrigatorio: aplicacao do plano exige revalidacao ao vivo no Google Drive.')
@@ -866,6 +1624,7 @@ def apply_metadata_link_validations(
                 'scan_roots',
                 'folder_path',
                 'include_subfolders',
+                'discover_missing_links',
                 'summary',
                 'eligible',
                 'blocked',
@@ -896,6 +1655,7 @@ def apply_metadata_link_validations(
         eligible = eligible[:limit]
 
     counts: Counter[str] = Counter()
+    linked_count = 0
     applied_items: list[dict[str, Any]] = []
     live_verified: list[tuple[dict[str, Any], MetadataValidationDecision]] = []
 
@@ -984,16 +1744,15 @@ def apply_metadata_link_validations(
             if extracted:
                 live_drive_id_counts[extracted] += 1
 
+        claimed_new_drive_ids: set[str] = set()
+
         for item, live_dec in live_verified:
             if cancel():
                 raise MetadataValidationCancelled('Validacao cancelada durante gravacao (rollback aplicado).')
 
             lid = live_dec.local_file_id
             did = live_dec.drive_id
-
-            if live_drive_id_counts[did] != 1:
-                counts['skipped_duplicate_drive_id_in_live_db'] += 1
-                continue
+            action = str(item.get('action') or 'validate_existing_link')
 
             # Reconfirmar ao vivo na tabela files que caminho, tamanho e webContentLink nao mudaram.
             frow = cur.execute(
@@ -1006,21 +1765,65 @@ def apply_metadata_link_validations(
                 continue
             live_did = extract_drive_file_id(frow[2] or '') or ''
             if (
-                live_did != did
-                or _positive_int(frow[1]) != live_dec.local_size
+                _positive_int(frow[1]) != live_dec.local_size
                 or _norm_path(frow[0]) != _norm_path(live_dec.local_path)
             ):
                 counts['skipped_db_changed'] += 1
                 continue
 
-            # Nunca sobrescrever uma rejeicao anterior para o mesmo drive_id!
+            if action == 'link_and_validate':
+                if live_did:
+                    # Link ja foi preenchido entre analise e aplicacao -> nao sobrescrever!
+                    counts['skipped_db_changed'] += 1
+                    continue
+                if live_drive_id_counts[did] != 0 or did in claimed_new_drive_ids:
+                    counts['skipped_duplicate_drive_id_in_live_db'] += 1
+                    continue
+            else:
+                if live_did != did:
+                    counts['skipped_db_changed'] += 1
+                    continue
+                if live_drive_id_counts[did] != 1:
+                    counts['skipped_duplicate_drive_id_in_live_db'] += 1
+                    continue
+
+            # Reconfirmar drive_link_validation dentro da transacao:
+            # 1) Nunca sobrescrever QUALQUER rejeicao (mesmo ID ou outro ID!).
+            # 2) Bloquear divergencia de ID e mudanca de validacao ocorrida depois da analise.
             vrow = cur.execute(
-                "SELECT drive_id, status FROM drive_link_validation WHERE local_file_id = ?",
+                "SELECT COALESCE(drive_id, ''), COALESCE(status, '') "
+                "FROM drive_link_validation WHERE local_file_id = ?",
                 (lid,),
             ).fetchone()
-            if vrow and str(vrow[0]) == did and str(vrow[1]) not in VALIDATED_LINK_STATUSES:
+            live_val_did = str(vrow[0]) if vrow else ''
+            live_val_status = str(vrow[1]) if vrow else ''
+            if vrow and live_val_status not in VALIDATED_LINK_STATUSES:
                 counts['skipped_existing_rejection'] += 1
                 continue
+            if vrow and live_val_did != did:
+                counts['skipped_validation_drive_id_mismatch'] += 1
+                continue
+            plan_prev_did = str(item.get('prev_validation_drive_id') or '')
+            plan_prev_status = str(item.get('prev_validation_status') or '')
+            if (live_val_did, live_val_status) != (plan_prev_did, plan_prev_status):
+                counts['skipped_validation_changed'] += 1
+                continue
+
+            if action == 'link_and_validate':
+                new_link = str(item.get('proposed_web_link') or '').strip() or _default_drive_web_link(did)
+                if extract_drive_file_id(new_link) != did:
+                    new_link = _default_drive_web_link(did)
+                cur.execute(
+                    "UPDATE files SET webContentLink = ? "
+                    "WHERE file_id = ? AND source = 'local' AND (webContentLink IS NULL OR TRIM(webContentLink) = '')",
+                    (new_link, lid),
+                )
+                if cur.rowcount != 1:
+                    counts['skipped_db_changed'] += 1
+                    continue
+                claimed_new_drive_ids.add(did)
+                live_drive_id_counts[did] += 1
+                linked_count += 1
 
             cur.execute(
                 """
@@ -1054,6 +1857,7 @@ def apply_metadata_link_validations(
                 'local_file_id': lid,
                 'drive_id': did,
                 'local_path': live_dec.local_path,
+                'action': action,
                 'has_thumbnail': live_dec.has_thumbnail,
             })
 
@@ -1077,6 +1881,8 @@ def apply_metadata_link_validations(
         'db_name': target_db,
         'selected_count': len(eligible),
         'counts': dict(counts),
+        'linked_count': linked_count,
+        'validated_existing_count': int(counts.get('validated', 0)) - linked_count,
         'skipped_total': sum(skipped_by_reason.values()),
         'skipped_by_reason': skipped_by_reason,
         'applied': applied_items,

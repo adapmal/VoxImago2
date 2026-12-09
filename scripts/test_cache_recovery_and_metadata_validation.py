@@ -30,8 +30,9 @@ from src.services.drive_link_validator import (
     MetadataValidationCancelled,
     analyze_metadata_link_validations,
     apply_metadata_link_validations,
+    index_local_folder_entries,
 )
-from src.services.thumbnail_prewarm import FolderThumbnailPrewarmWorker
+from src.services.thumbnail_prewarm import FolderThumbnailPrewarmWorker, collect_folder_thumbnail_items
 from src.services.thumbnail_service import (
     THUMBNAIL_MODE_AUTO,
     THUMBNAIL_MODE_CLOUD_ONLY,
@@ -104,9 +105,16 @@ def _png_bytes(color=(30, 120, 220)) -> bytes:
 
 
 class FakeDriveAdapter:
-    def __init__(self, items: dict[str, dict], children_by_parent: dict[str, list[str]], drive_name: str = 'Banco de Imagens'):
+    def __init__(
+        self,
+        items: dict[str, dict],
+        children_by_parent: dict[str, list[str]],
+        drive_name: str = 'Banco de Imagens',
+        children_items_by_parent: dict[str, list[dict]] | None = None,
+    ):
         self.items = items
         self.children_by_parent = children_by_parent
+        self.children_items_by_parent = children_items_by_parent
         self.drive_name = drive_name
         self.get_calls: list[str] = []
 
@@ -121,7 +129,19 @@ class FakeDriveAdapter:
         return self.drive_name
 
     def list_children_names(self, parent_id: str, drive_id: str | None = None) -> list[str]:
+        if self.children_items_by_parent is not None and parent_id in self.children_items_by_parent:
+            return [str(ch.get('name') or '') for ch in self.children_items_by_parent[parent_id]]
         return list(self.children_by_parent.get(parent_id, []))
+
+    def list_children_items(self, parent_id: str, drive_id: str | None = None) -> list[dict]:
+        if self.children_items_by_parent is not None:
+            return list(self.children_items_by_parent.get(parent_id, []))
+        res = []
+        for item in self.items.values():
+            if isinstance(item, dict) and not item.get('trashed'):
+                if parent_id in (item.get('parents') or []):
+                    res.append(item)
+        return res
 
 
 class CacheCompatibilityAndRecoveryTests(unittest.TestCase):
@@ -911,6 +931,507 @@ class CacheCompatibilityAndRecoveryTests(unittest.TestCase):
             cnt = conn.execute("SELECT COUNT(*) FROM drive_link_validation").fetchone()[0]
             conn.close()
             self.assertEqual(cnt, 0)
+
+    def test_11_index_local_folder_entries_supports_long_paths_dry_run_and_preserves_existing(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            db_path = tmp / 'file_index.db'
+            root_folder = tmp / 'PastaAlvo'
+            normal_sub = root_folder / 'SubNormal'
+            normal_sub.mkdir(parents=True)
+
+            # Criar subpasta que excede 260 chars (MAX_PATH do Windows)
+            deep_parts = ['SubPastaLongaComNomeExtensoParaTestarMaxPath_' + str(i) for i in range(6)]
+            deep_dir_str = os.path.join(str(root_folder), *deep_parts)
+            self.assertGreater(len(deep_dir_str), 260)
+            os.makedirs(win_long_path(deep_dir_str), exist_ok=True)
+
+            existing_file = normal_sub / 'ja_existe.jpg'
+            existing_file.write_bytes(b'existing-bytes')
+            new_normal_file = normal_sub / 'novo_normal.jpg'
+            new_normal_file.write_bytes(b'new-normal-bytes')
+            new_deep_file_str = os.path.join(deep_dir_str, 'foto_muito_longa.jpg')
+            with open(win_long_path(new_deep_file_str), 'wb') as f:
+                f.write(b'deep-bytes-12345')
+
+            # Banco com 1 registro ja existente (com description e webContentLink que NAO podem ser tocados!)
+            conn = sqlite3.connect(str(db_path))
+            conn.execute(
+                """
+                CREATE TABLE files (
+                    file_id TEXT PRIMARY KEY, name TEXT, path TEXT, mimeType TEXT, source TEXT,
+                    description TEXT, thumbnailLink TEXT, thumbnailPath TEXT, size INTEGER,
+                    modifiedTime INTEGER, createdTime INTEGER, parentId TEXT, webContentLink TEXT,
+                    starred INTEGER DEFAULT 0, thumbnailRotation INTEGER DEFAULT 0
+                )
+                """
+            )
+            exist_cid = to_canonical_id(str(existing_file))
+            conn.execute(
+                "INSERT INTO files (file_id, name, path, mimeType, source, description, size, modifiedTime, createdTime, parentId, webContentLink) "
+                "VALUES (?, 'ja_existe.jpg', ?, 'image/jpeg', 'local', 'TagPreservada', 14, 1700000000, 1700000000, ?, 'https://drive.google.com/uc?id=DRV_KEEP_00001')",
+                (exist_cid, exist_cid, to_canonical_id(str(normal_sub))),
+            )
+            conn.commit()
+            conn.close()
+
+            # 1) Dry-run: encontra os 2 arquivos novos (incluindo o >260 chars), sem alterar o banco!
+            dry = index_local_folder_entries(
+                db_name=str(db_path),
+                folder_path=str(root_folder),
+                include_subfolders=True,
+                dry_run=True,
+            )
+            self.assertEqual(dry['new_files'], 2)
+            self.assertEqual(dry['inserted_files'], 0)
+            self.assertGreaterEqual(dry['long_path_entries'], 1)
+
+            # 2) Aplicacao: insere apenas os novos com caminhos limpos (sem \\?\), preservando o existente!
+            applied = index_local_folder_entries(
+                db_name=str(db_path),
+                folder_path=str(root_folder),
+                include_subfolders=True,
+                dry_run=False,
+            )
+            self.assertEqual(applied['inserted_files'], 2)
+
+            conn = sqlite3.connect(str(db_path))
+            rows = dict(
+                (r[0], (r[1], r[2], r[3]))
+                for r in conn.execute("SELECT file_id, path, description, webContentLink FROM files WHERE source='local'").fetchall()
+            )
+            conn.close()
+
+            deep_cid = to_canonical_id(new_deep_file_str)
+            self.assertIn(deep_cid, rows)
+            self.assertFalse(rows[deep_cid][0].startswith('\\\\?\\'))
+            # Existente 100% preservado!
+            self.assertEqual(rows[exist_cid][1], 'TagPreservada')
+            self.assertEqual(rows[exist_cid][2], 'https://drive.google.com/uc?id=DRV_KEEP_00001')
+
+            # 3) collect_folder_thumbnail_items tambem encontra o arquivo em >260 chars!
+            collected = collect_folder_thumbnail_items(str(root_folder), db_name=str(db_path), include_subfolders=True)
+            collected_paths = {to_canonical_id(it['path']) for it in collected}
+            self.assertIn(deep_cid, collected_paths)
+
+    def test_12_discover_missing_links_handles_new_links_candidate_restoration_homonyms_and_live_revalidation(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / 'file_index.db'
+            drive_id = '0AOB-ISqqs76_Uk9PVA'
+            scan_root = r'L:\Drives Compartilhados\Banco de Imagens'
+            folder_target = rf'{scan_root}\Teste\PastaMista'
+
+            f_ok = to_canonical_id(rf'{folder_target}\sem_link_ok.jpg')
+            f_cand_ok = to_canonical_id(rf'{folder_target}\candidato_33_ok.jpg')
+            f_cand_bad = to_canonical_id(rf'{folder_target}\candidato_33_div.jpg')
+            f_homo_leaf = to_canonical_id(rf'{folder_target}\homonimo.jpg')
+            f_homo_sub = to_canonical_id(rf'{folder_target}\SubHomonima\foto_sub.jpg')
+            f_bad_size = to_canonical_id(rf'{folder_target}\tam_errado.jpg')
+            f_already_used = to_canonical_id(rf'{folder_target}\ja_usado.jpg')
+            f_other_owner = to_canonical_id(rf'{scan_root}\OutroAno\dono.jpg')
+            f_subdir_rec = to_canonical_id(rf'{folder_target}\SubHomonima')
+
+            rows = [
+                # Registro de pasta (mimeType='folder') deve ser ignorado pelo validador!
+                {'file_id': f_subdir_rec, 'name': 'SubHomonima', 'path': f_subdir_rec, 'size': 0, 'mimeType': 'folder', 'webContentLink': ''},
+                {'file_id': f_ok, 'name': 'sem_link_ok.jpg', 'path': f_ok, 'size': 5001, 'webContentLink': ''},
+                {'file_id': f_cand_ok, 'name': 'candidato_33_ok.jpg', 'path': f_cand_ok, 'size': 5002, 'webContentLink': ''},
+                {'file_id': f_cand_bad, 'name': 'candidato_33_div.jpg', 'path': f_cand_bad, 'size': 5003, 'webContentLink': ''},
+                {'file_id': f_homo_leaf, 'name': 'homonimo.jpg', 'path': f_homo_leaf, 'size': 5004, 'webContentLink': ''},
+                {'file_id': f_homo_sub, 'name': 'foto_sub.jpg', 'path': f_homo_sub, 'size': 5005, 'webContentLink': ''},
+                {'file_id': f_bad_size, 'name': 'tam_errado.jpg', 'path': f_bad_size, 'size': 5006, 'webContentLink': ''},
+                {'file_id': f_already_used, 'name': 'ja_usado.jpg', 'path': f_already_used, 'size': 5007, 'webContentLink': ''},
+                {'file_id': f_other_owner, 'name': 'dono.jpg', 'path': f_other_owner, 'size': 5007, 'webContentLink': 'https://drive.google.com/uc?id=DRV_USED_000007'},
+            ]
+            _create_files_db(db_path, rows, with_validation_table=True)
+            conn = sqlite3.connect(str(db_path))
+            # Os 2 casos do tipo "33 arquivos": drive_link_validation positivo mas webContentLink vazio
+            conn.execute(
+                "INSERT INTO drive_link_validation (local_file_id, drive_id, status, validated_at) "
+                "VALUES (?, 'DRV_CAND_OK_002', 'trusted_metadata', 1700000000)",
+                (f_cand_ok,),
+            )
+            conn.execute(
+                "INSERT INTO drive_link_validation (local_file_id, drive_id, status, validated_at) "
+                "VALUES (?, 'DRV_OLD_MISM_99', 'trusted_metadata', 1700000000)",
+                (f_cand_bad,),
+            )
+            conn.commit()
+            conn.close()
+
+            f_teste = {'id': 'F_TESTE', 'name': 'Teste', 'mimeType': 'application/vnd.google-apps.folder', 'parents': [drive_id], 'driveId': drive_id, 'trashed': False}
+            f_mista = {'id': 'F_MISTA', 'name': 'PastaMista', 'mimeType': 'application/vnd.google-apps.folder', 'parents': ['F_TESTE'], 'driveId': drive_id, 'trashed': False}
+            f_sub_1 = {'id': 'F_SUB_1', 'name': 'SubHomonima', 'mimeType': 'application/vnd.google-apps.folder', 'parents': ['F_MISTA'], 'driveId': drive_id, 'trashed': False}
+            f_sub_2 = {'id': 'F_SUB_2', 'name': 'SubHomonima', 'mimeType': 'application/vnd.google-apps.folder', 'parents': ['F_MISTA'], 'driveId': drive_id, 'trashed': False}
+
+            d_ok = {'id': 'DRV_DISC_OK_001', 'name': 'sem_link_ok.jpg', 'size': '5001', 'mimeType': 'image/jpeg', 'parents': ['F_MISTA'], 'driveId': drive_id, 'trashed': False, 'hasThumbnail': True}
+            d_cand_ok = {'id': 'DRV_CAND_OK_002', 'name': 'candidato_33_ok.jpg', 'size': '5002', 'mimeType': 'image/jpeg', 'parents': ['F_MISTA'], 'driveId': drive_id, 'trashed': False, 'hasThumbnail': True}
+            d_cand_real = {'id': 'DRV_CAND_NEW_03', 'name': 'candidato_33_div.jpg', 'size': '5003', 'mimeType': 'image/jpeg', 'parents': ['F_MISTA'], 'driveId': drive_id, 'trashed': False, 'hasThumbnail': True}
+            d_homo_1 = {'id': 'DRV_HOMO_A_0004', 'name': 'homonimo.jpg', 'size': '5004', 'mimeType': 'image/jpeg', 'parents': ['F_MISTA'], 'driveId': drive_id, 'trashed': False}
+            d_homo_2 = {'id': 'DRV_HOMO_B_0004', 'name': 'homonimo.jpg', 'size': '5004', 'mimeType': 'image/jpeg', 'parents': ['F_MISTA'], 'driveId': drive_id, 'trashed': False}
+            d_sub_file = {'id': 'DRV_SUB_0000005', 'name': 'foto_sub.jpg', 'size': '5005', 'mimeType': 'image/jpeg', 'parents': ['F_SUB_1'], 'driveId': drive_id, 'trashed': False}
+            d_bad_size = {'id': 'DRV_SIZE_000006', 'name': 'tam_errado.jpg', 'size': '9999', 'mimeType': 'image/jpeg', 'parents': ['F_MISTA'], 'driveId': drive_id, 'trashed': False}
+            d_used = {'id': 'DRV_USED_000007', 'name': 'ja_usado.jpg', 'size': '5007', 'mimeType': 'image/jpeg', 'parents': ['F_MISTA'], 'driveId': drive_id, 'trashed': False}
+
+            items_map = {
+                x['id']: x for x in (
+                    f_teste, f_mista, f_sub_1, f_sub_2,
+                    d_ok, d_cand_ok, d_cand_real, d_homo_1, d_homo_2, d_sub_file, d_bad_size, d_used,
+                )
+            }
+            children_items = {
+                drive_id: [f_teste],
+                'F_TESTE': [f_mista],
+                'F_MISTA': [f_sub_1, f_sub_2, d_ok, d_cand_ok, d_cand_real, d_homo_1, d_homo_2, d_bad_size, d_used],
+                'F_SUB_1': [d_sub_file],
+            }
+            adapter = FakeDriveAdapter(items_map, {}, children_items_by_parent=children_items)
+
+            plan = analyze_metadata_link_validations(
+                db_name=str(db_path),
+                adapter=adapter,
+                scan_roots=[scan_root],
+                expected_drive_id=drive_id,
+                folder_path=folder_target,
+                include_subfolders=True,
+                discover_missing_links=True,
+            )
+
+            s = plan['summary']
+            # 7 arquivos reais avaliados (o registro de pasta SubHomonima foi ignorado!)
+            self.assertEqual(s['scanned_candidates'], 7)
+            self.assertEqual(s['eligible_trusted_metadata'], 2)
+            self.assertEqual(s['eligible_link_and_validate'], 2)
+            self.assertEqual(s['eligible_restored_candidate'], 1)
+            self.assertEqual(s['blocked'], 5)
+            br = s['blocked_by_reason']
+            self.assertEqual(br.get('existing_validation_drive_id_mismatch'), 1)
+            self.assertEqual(br.get('homonymous_remote_name'), 1)
+            self.assertEqual(br.get('homonymous_ancestor_folder'), 1)
+            self.assertEqual(br.get('size_mismatch'), 1)
+            self.assertEqual(br.get('duplicate_drive_id_in_local_db'), 1)
+
+            # Aplicar com revalidacao ao vivo no Drive -> grava webContentLink + drive_link_validation juntos!
+            applied = apply_metadata_link_validations(plan, adapter=adapter)
+            self.assertEqual(applied['counts'].get('validated'), 2)
+            self.assertEqual(applied['linked_count'], 2)
+            self.assertEqual(applied['skipped_total'], 0)
+
+            # Conferir que ambos agora tem webContentLink preenchido E passam em diagnose_validated_drive_id!
+            did1, _t1, r1 = diagnose_validated_drive_id({'source': 'local', 'file_id': f_ok, 'path': f_ok}, db_name=str(db_path))
+            did2, _t2, r2 = diagnose_validated_drive_id({'source': 'local', 'file_id': f_cand_ok, 'path': f_cand_ok}, db_name=str(db_path))
+            self.assertEqual((did1, r1), ('DRV_DISC_OK_001', 'ok'))
+            self.assertEqual((did2, r2), ('DRV_CAND_OK_002', 'ok'))
+
+            # Re-aplicar o mesmo plano: agora os 2 ja tem webContentLink preenchido -> pulados como skipped_db_changed (nunca sobrescreve!)
+            reapplied = apply_metadata_link_validations(plan, adapter=adapter)
+            self.assertEqual(reapplied['counts'].get('validated', 0), 0)
+            self.assertEqual(reapplied['counts'].get('skipped_db_changed'), 2)
+
+    def test_13_database_update_never_wipes_webcontentlink_with_empty_string(self):
+        from src.database.database import FileIndexer
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / 'idx.db'
+            indexer = FileIndexer(str(db_path))
+            try:
+                p = to_canonical_id(r'L:\Drives Compartilhados\Banco de Imagens\2024\keep_link.jpg')
+                indexer.save_files_in_batch([{
+                    'id': p,
+                    'name': 'keep_link.jpg',
+                    'path': p,
+                    'mimeType': 'image/jpeg',
+                    'source': 'local',
+                    'description': 'TagOriginal',
+                    'thumbnailLink': 'https://lh3.googleusercontent.com/orig',
+                    'thumbnailPath': '',
+                    'size': 1234,
+                    'modifiedTime': 1700000000,
+                    'createdTime': 1700000000,
+                    'parentId': to_canonical_id(r'L:\Drives Compartilhados\Banco de Imagens\2024'),
+                    'webContentLink': 'https://drive.google.com/file/d/DRV_PRESERVE_01/view',
+                }], source='local')
+
+                # Atualizar com webContentLink='' e thumbnailLink='' NAO pode apagar os links existentes!
+                indexer.update_description(
+                    p,
+                    'TagNova',
+                    thumbnailLink='',
+                    webContentLink='',
+                    commit=True,
+                )
+                row = indexer.cursor.execute(
+                    "SELECT description, thumbnailLink, webContentLink FROM files WHERE file_id = ?",
+                    (p,),
+                ).fetchone()
+                self.assertEqual(row[0], 'TagNova')
+                self.assertEqual(row[1], 'https://lh3.googleusercontent.com/orig')
+                self.assertEqual(row[2], 'https://drive.google.com/file/d/DRV_PRESERVE_01/view')
+            finally:
+                indexer.close()
+
+    def test_14_cli_index_folder_and_discover_missing_links_end_to_end(self):
+        from scripts import validate_drive_links_metadata as val_cli
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            scan_root = tmp / 'BancoDeImagens'
+            folder_target = scan_root / 'Teste' / 'PastaNova'
+            folder_target.mkdir(parents=True)
+            img_file = folder_target / 'foto_nova.jpg'
+            img_file.write_bytes(b'JPEG-DATA-123456')
+
+            db_path = tmp / 'file_index.db'
+            _create_files_db(db_path, [], with_validation_table=True)
+            drive_id = '0AOB-ISqqs76_Uk9PVA'
+            settings_file = tmp / 'settings.json'
+            settings_file.write_text(json.dumps({
+                'production_drive_id': drive_id,
+                'scan_folders': [str(scan_root)],
+            }), encoding='utf-8')
+            token_file = tmp / 'token.json'
+            token_file.write_text('{}', encoding='utf-8')
+            plan_val = tmp / 'plan_disc.json'
+            rep_val = tmp / 'rep_disc.json'
+
+            # 1) index-folder --dry-run (nao grava)
+            rc_dry = val_cli.main([
+                '--mode', 'index-folder',
+                '--db', str(db_path),
+                '--folder', str(folder_target),
+                '--include-subfolders',
+                '--dry-run',
+            ])
+            self.assertEqual(rc_dry, 0)
+            conn = sqlite3.connect(str(db_path))
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM files").fetchone()[0], 0)
+            conn.close()
+
+            # 2) index-folder (cria backup automatico e insere foto_nova.jpg no banco!)
+            rc_idx = val_cli.main([
+                '--mode', 'index-folder',
+                '--db', str(db_path),
+                '--folder', str(folder_target),
+                '--include-subfolders',
+            ])
+            self.assertEqual(rc_idx, 0)
+            conn = sqlite3.connect(str(db_path))
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM files WHERE source='local'").fetchone()[0], 1)
+            conn.close()
+
+            # 3) analyze --discover-missing-links -> apply (descobre, revalida ao vivo e grava link + validacao!)
+            f_teste = {'id': 'F_T', 'name': 'Teste', 'mimeType': 'application/vnd.google-apps.folder', 'parents': [drive_id], 'driveId': drive_id, 'trashed': False}
+            f_nova = {'id': 'F_N', 'name': 'PastaNova', 'mimeType': 'application/vnd.google-apps.folder', 'parents': ['F_T'], 'driveId': drive_id, 'trashed': False}
+            d_img = {'id': 'DRV_NEW_CLI_001', 'name': 'foto_nova.jpg', 'size': str(img_file.stat().st_size), 'mimeType': 'image/jpeg', 'parents': ['F_N'], 'driveId': drive_id, 'trashed': False, 'hasThumbnail': True}
+            fake_adapter = FakeDriveAdapter(
+                items={x['id']: x for x in (f_teste, f_nova, d_img)},
+                children_by_parent={},
+                children_items_by_parent={
+                    drive_id: [f_teste],
+                    'F_T': [f_nova],
+                    'F_N': [d_img],
+                },
+            )
+            with patch.object(val_cli, 'OAuthTokenHttpAdapter', return_value=fake_adapter):
+                rc_an = val_cli.main([
+                    '--mode', 'analyze',
+                    '--db', str(db_path),
+                    '--token', str(token_file),
+                    '--settings', str(settings_file),
+                    '--folder', str(folder_target),
+                    '--include-subfolders',
+                    '--discover-missing-links',
+                    '--plan', str(plan_val),
+                ])
+                self.assertEqual(rc_an, 0)
+
+                rc_ap = val_cli.main([
+                    '--mode', 'apply',
+                    '--db', str(db_path),
+                    '--token', str(token_file),
+                    '--plan', str(plan_val),
+                    '--report', str(rep_val),
+                ])
+                self.assertEqual(rc_ap, 0)
+
+            rep = json.loads(rep_val.read_text(encoding='utf-8'))
+            self.assertEqual(rep['linked_count'], 1)
+            self.assertEqual(rep['counts'].get('validated'), 1)
+            cid = to_canonical_id(str(img_file))
+            did, _t, reason = diagnose_validated_drive_id({'source': 'local', 'file_id': cid, 'path': cid}, db_name=str(db_path))
+            self.assertEqual((did, reason), ('DRV_NEW_CLI_001', 'ok'))
+
+    def test_15_reconcile_cancel_and_read_error_never_delete_existing_folders_or_files(self):
+        from src.database.database import FileIndexer
+        from src.services.path_reconciler import reconcile_moved_paths
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            root = tmp / 'Acervo'
+            sub_a = root / 'SubA'
+            sub_b = root / 'SubB'
+            sub_a.mkdir(parents=True)
+            sub_b.mkdir(parents=True)
+            file_a = sub_a / 'foto_a.jpg'
+            file_b = sub_b / 'foto_b.jpg'
+            file_a.write_bytes(b'AAA12345')
+            file_b.write_bytes(b'BBB12345')
+
+            db_path = tmp / 'reconcile.db'
+            indexer = FileIndexer(str(db_path))
+            cid_sub_a = to_canonical_id(str(sub_a))
+            cid_sub_b = to_canonical_id(str(sub_b))
+            cid_gone = to_canonical_id(str(root / 'SubApagada'))
+            cid_fa = to_canonical_id(str(file_a))
+            cid_fb = to_canonical_id(str(file_b))
+            try:
+                indexer.save_files_in_batch([
+                    {'id': cid_sub_a, 'name': 'SubA', 'path': cid_sub_a, 'mimeType': 'folder', 'source': 'local', 'size': 0, 'modifiedTime': 100, 'createdTime': 100, 'parentId': ''},
+                    {'id': cid_sub_b, 'name': 'SubB', 'path': cid_sub_b, 'mimeType': 'folder', 'source': 'local', 'size': 0, 'modifiedTime': 100, 'createdTime': 100, 'parentId': ''},
+                    {'id': cid_gone, 'name': 'SubApagada', 'path': cid_gone, 'mimeType': 'folder', 'source': 'local', 'size': 0, 'modifiedTime': 100, 'createdTime': 100, 'parentId': ''},
+                    {'id': cid_fa, 'name': 'foto_a.jpg', 'path': cid_fa, 'mimeType': 'image/jpeg', 'source': 'local', 'size': 8, 'modifiedTime': 100, 'createdTime': 100, 'parentId': cid_sub_a},
+                    {'id': cid_fb, 'name': 'foto_b.jpg', 'path': cid_fb, 'mimeType': 'image/jpeg', 'source': 'local', 'size': 8, 'modifiedTime': 100, 'createdTime': 100, 'parentId': cid_sub_b},
+                ], source='local')
+            finally:
+                indexer.close()
+
+            # 1) Cancelamento durante walk_long_path deve propagar excecao e NAO apagar nenhuma pasta/arquivo!
+            checks = {'n': 0}
+
+            def cancel_after_root():
+                checks['n'] += 1
+                return checks['n'] >= 4
+
+            with self.assertRaises(RuntimeError):
+                reconcile_moved_paths(str(db_path), [str(root)], cancel_check=cancel_after_root)
+
+            conn = sqlite3.connect(str(db_path))
+            fids_after_cancel = {r[0] for r in conn.execute("SELECT file_id FROM files").fetchall()}
+            fts_after_cancel = {r[0] for r in conn.execute("SELECT file_id FROM search_index").fetchall()}
+            conn.close()
+            for expected_id in (cid_sub_a, cid_sub_b, cid_gone, cid_fa, cid_fb):
+                self.assertIn(expected_id, fids_after_cancel)
+                self.assertIn(expected_id, fts_after_cancel)
+
+            # 2) Erro de leitura (PermissionError) em SubB marca ramo incompleto -> SubB e foto_b preservados,
+            #    enquanto SubApagada (realmente removida fora do ramo com erro) e limpa normalmente!
+            real_scandir = os.scandir
+
+            def failing_scandir(path):
+                if os.path.normcase(strip_win_long_path_prefix(str(path))) == os.path.normcase(str(sub_b)):
+                    raise PermissionError('acesso negado simulado em SubB')
+                return real_scandir(path)
+
+            with patch('src.utils.exif_utils.os.scandir', side_effect=failing_scandir):
+                reconcile_moved_paths(str(db_path), [str(root)])
+
+            conn = sqlite3.connect(str(db_path))
+            fids_after_err = {r[0] for r in conn.execute("SELECT file_id FROM files").fetchall()}
+            fts_after_err = {r[0] for r in conn.execute("SELECT file_id FROM search_index").fetchall()}
+            conn.close()
+            self.assertIn(cid_sub_a, fids_after_err)
+            self.assertIn(cid_sub_b, fids_after_err)
+            self.assertIn(cid_fb, fids_after_err)
+            self.assertIn(cid_fb, fts_after_err)
+            self.assertNotIn(cid_gone, fids_after_err)
+
+    def test_16_stale_plan_preserves_post_analysis_rejection_for_other_id_and_blocks_validation_drift(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / 'file_index.db'
+            drive_id = '0AOB-ISqqs76_Uk9PVA'
+            scan_root = r'L:\Drives Compartilhados\Banco de Imagens'
+            folder_target = rf'{scan_root}\2024\Evento'
+
+            f1 = to_canonical_id(rf'{folder_target}\f1.jpg')
+            f2 = to_canonical_id(rf'{folder_target}\f2.jpg')
+            f3 = to_canonical_id(rf'{folder_target}\f3.jpg')
+            rows = [
+                {'file_id': f1, 'name': 'f1.jpg', 'path': f1, 'size': 3001, 'webContentLink': 'https://drive.google.com/uc?id=DRV_STALE_00001'},
+                {'file_id': f2, 'name': 'f2.jpg', 'path': f2, 'size': 3002, 'webContentLink': 'https://drive.google.com/uc?id=DRV_STALE_00002'},
+                {'file_id': f3, 'name': 'f3.jpg', 'path': f3, 'size': 3003, 'webContentLink': 'https://drive.google.com/uc?id=DRV_STALE_00003'},
+            ]
+            _create_files_db(db_path, rows, with_validation_table=True)
+
+            remote_items = {
+                'FOLD_2024': {'id': 'FOLD_2024', 'name': '2024', 'mimeType': 'application/vnd.google-apps.folder', 'parents': [drive_id], 'driveId': drive_id, 'trashed': False},
+                'FOLD_EVENTO': {'id': 'FOLD_EVENTO', 'name': 'Evento', 'mimeType': 'application/vnd.google-apps.folder', 'parents': ['FOLD_2024'], 'driveId': drive_id, 'trashed': False},
+                'DRV_STALE_00001': {'id': 'DRV_STALE_00001', 'name': 'f1.jpg', 'size': '3001', 'mimeType': 'image/jpeg', 'parents': ['FOLD_EVENTO'], 'driveId': drive_id, 'trashed': False, 'hasThumbnail': True},
+                'DRV_STALE_00002': {'id': 'DRV_STALE_00002', 'name': 'f2.jpg', 'size': '3002', 'mimeType': 'image/jpeg', 'parents': ['FOLD_EVENTO'], 'driveId': drive_id, 'trashed': False, 'hasThumbnail': True},
+                'DRV_STALE_00003': {'id': 'DRV_STALE_00003', 'name': 'f3.jpg', 'size': '3003', 'mimeType': 'image/jpeg', 'parents': ['FOLD_EVENTO'], 'driveId': drive_id, 'trashed': False, 'hasThumbnail': True},
+            }
+            adapter = FakeDriveAdapter(
+                items=remote_items,
+                children_by_parent={
+                    drive_id: ['2024'],
+                    'FOLD_2024': ['Evento'],
+                    'FOLD_EVENTO': ['f1.jpg', 'f2.jpg', 'f3.jpg'],
+                },
+            )
+
+            # 1) Analise inicial aprova os 3 (drive_link_validation ainda vazia)
+            stale_plan = analyze_metadata_link_validations(
+                db_name=str(db_path),
+                adapter=adapter,
+                scan_roots=[scan_root],
+                expected_drive_id=drive_id,
+                folder_path=folder_target,
+            )
+            self.assertEqual(stale_plan['summary']['eligible_trusted_metadata'], 3)
+
+            # 2) DEPOIS da analise:
+            #    - f1 recebe rejeicao hash_mismatch para OUTRO ID
+            #    - f2 recebe valid_hash para OUTRO ID
+            #    - f3 recebe valid_hash para o MESMO ID (mudou desde a analise!)
+            conn = sqlite3.connect(str(db_path))
+            conn.execute(
+                "INSERT INTO drive_link_validation (local_file_id, drive_id, status, validated_at) "
+                "VALUES (?, 'DRV_OUTRO_REJ_9', 'hash_mismatch', 1700000100)",
+                (f1,),
+            )
+            conn.execute(
+                "INSERT INTO drive_link_validation (local_file_id, drive_id, status, validated_at) "
+                "VALUES (?, 'DRV_OUTRO_VAL_9', 'valid_hash', 1700000100)",
+                (f2,),
+            )
+            conn.execute(
+                "INSERT INTO drive_link_validation (local_file_id, drive_id, status, validated_at) "
+                "VALUES (?, 'DRV_STALE_00003', 'valid_hash', 1700000100)",
+                (f3,),
+            )
+            conn.commit()
+            conn.close()
+
+            # 3) Aplicar o plano antigo NAO pode sobrescrever nenhum dos 3!
+            res = apply_metadata_link_validations(stale_plan, adapter=adapter)
+            self.assertEqual(res['counts'].get('validated', 0), 0)
+            self.assertEqual(res['counts'].get('skipped_existing_rejection'), 1)
+            self.assertEqual(res['counts'].get('skipped_validation_drive_id_mismatch'), 1)
+            self.assertEqual(res['counts'].get('skipped_validation_changed'), 1)
+            self.assertEqual(res['skipped_total'], 3)
+
+            # Confirmar no banco que todas as 3 entradas posteriores foram 100% preservadas!
+            conn = sqlite3.connect(str(db_path))
+            vals = {
+                r[0]: (r[1], r[2])
+                for r in conn.execute("SELECT local_file_id, drive_id, status FROM drive_link_validation").fetchall()
+            }
+            conn.close()
+            self.assertEqual(vals[f1], ('DRV_OUTRO_REJ_9', 'hash_mismatch'))
+            self.assertEqual(vals[f2], ('DRV_OUTRO_VAL_9', 'valid_hash'))
+            self.assertEqual(vals[f3], ('DRV_STALE_00003', 'valid_hash'))
+
+            # 4) Nova analise tambem bloqueia f1 (rejeicao) e f2 (divergencia de ID) e reconhece f3 (ja validado)
+            fresh_plan = analyze_metadata_link_validations(
+                db_name=str(db_path),
+                adapter=adapter,
+                scan_roots=[scan_root],
+                expected_drive_id=drive_id,
+                folder_path=folder_target,
+            )
+            self.assertEqual(fresh_plan['summary']['eligible_trusted_metadata'], 0)
+            self.assertEqual(fresh_plan['summary']['already_validated'], 1)
+            self.assertEqual(fresh_plan['summary']['blocked_by_reason'].get('existing_rejection_preserved'), 1)
+            self.assertEqual(fresh_plan['summary']['blocked_by_reason'].get('existing_validation_drive_id_mismatch'), 1)
 
 
 if __name__ == '__main__':

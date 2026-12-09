@@ -58,12 +58,15 @@ def sync_single_folder_snapshot(db_path: str, folder_path: str, cancel_check=Non
         return summary
     if not db_path or db_path == ':memory:' or not folder_path:
         return summary
-    if not os.path.isdir(folder_path):
+    from src.utils.exif_utils import strip_win_long_path_prefix, win_long_path
+    clean_folder = strip_win_long_path_prefix(folder_path)
+    scan_folder = win_long_path(clean_folder)
+    if not os.path.isdir(scan_folder):
         return summary
 
     try:
         valid_entries = []
-        with os.scandir(folder_path) as it:
+        with os.scandir(scan_folder) as it:
             for idx_e, entry in enumerate(it):
                 if (idx_e & 31) == 0 and _is_cancelled():
                     summary['cancelled'] = True
@@ -97,7 +100,7 @@ def sync_single_folder_snapshot(db_path: str, folder_path: str, cancel_check=Non
         conn.execute("PRAGMA busy_timeout=15000")
         cursor = conn.cursor()
 
-        norm_folder = os.path.normcase(os.path.normpath(folder_path))
+        norm_folder = os.path.normcase(os.path.normpath(clean_folder))
         raw_norm_folder = os.path.normpath(folder_path)
         norm_folder_slashes = raw_norm_folder.replace('\\', '/')
         possible_parents = (
@@ -860,7 +863,7 @@ class list_update:
     @staticmethod
     def _schedule_background_folder_sync(app, folder_path):
         """Agenda conferência da pasta em segundo plano mantendo no máximo 1 worker ativo."""
-        if getattr(app, '_closing', False):
+        if getattr(app, '_closing', False) or getattr(app, 'maintenance_running', False):
             return
         db_path = getattr(getattr(app, 'indexer', None), 'db_name', None)
         if not db_path or db_path == ':memory:' or not folder_path:
@@ -887,6 +890,9 @@ class list_update:
 
     @staticmethod
     def _launch_folder_sync_worker(app, gen, db_path, folder_path):
+        if getattr(app, '_closing', False) or getattr(app, 'maintenance_running', False):
+            app._folder_sync_pending_request = None
+            return
         threads = getattr(app, '_folder_sync_threads', None)
         if threads is None:
             threads = []

@@ -5,6 +5,7 @@ import logging
 from datetime import datetime, timezone
 from PyQt6.QtCore import QObject, pyqtSignal
 from src.database.database import FileIndexer
+from src.utils.exif_utils import WalkCancelledError, strip_win_long_path_prefix, walk_long_path, win_long_path
 
 
 class LocalScan(QObject):
@@ -25,18 +26,21 @@ class LocalScan(QObject):
         self.update_status_signal.emit("Contando arquivos...")
 
         for scan_path in self.scan_path:
-            if not os.path.exists(scan_path) or not self.is_running:
+            if not os.path.exists(win_long_path(scan_path)) or not self.is_running:
                 continue
 
-            for root, dirs, files in os.walk(scan_path):
-                if not self.is_running:
-                    break
-                total += len(dirs)
-                total += len([f for f in files if f.lower() != 'desktop.ini'])
+            try:
+                for root, dirs, files in walk_long_path(scan_path, cancel_check=lambda: not self.is_running):
+                    if not self.is_running:
+                        break
+                    total += len(dirs)
+                    total += len([f for f in files if f.lower() != 'desktop.ini'])
 
-                if total % 1000 == 0:
-                    self.update_status_signal.emit(
-                        f"Contados {total:,} itens...")
+                    if total % 1000 == 0:
+                        self.update_status_signal.emit(
+                            f"Contados {total:,} itens...")
+            except WalkCancelledError:
+                break
 
         return total
 
@@ -90,99 +94,108 @@ class LocalScan(QObject):
 
         total_processed = 0
         for scan_path in self.scan_path:
-            logging.info(f"🔍 Escaneando caminho: {scan_path}")
-            if not os.path.exists(scan_path):
-                logging.error(f"❌ Caminho não existe: {scan_path}")
+            clean_scan = strip_win_long_path_prefix(os.path.normpath(scan_path))
+            norm_scan_key = os.path.normcase(clean_scan)
+            logging.info(f"🔍 Escaneando caminho: {clean_scan}")
+            if not os.path.exists(win_long_path(clean_scan)):
+                logging.error(f"❌ Caminho não existe: {clean_scan}")
                 continue
             if not self.is_running:
                 break
-            for root, dirs, files in os.walk(scan_path):
-                if not self.is_running:
-                    break
-                for name in dirs:
-                    dir_path = os.path.normcase(os.path.normpath(os.path.join(root, name)))
-                    parent_id = '' if root == scan_path else os.path.normcase(os.path.normpath(os.path.dirname(
-                        dir_path)))
-                    try:
-                        modified = int(os.path.getmtime(dir_path))
-                        created = int(os.path.getctime(dir_path))
-                        ano_caminho = extrair_ano_banco_imagens(dir_path) or 0
-                        if modified < 0:
-                            logging.warning(
-                                f"Aviso: Tempo de modificação negativo para {dir_path}")
-                            continue
-                    except (FileNotFoundError, PermissionError) as e:
-                        logging.error(f"Erro ao acessar pasta {dir_path}: {e}")
-                        continue
-                    dir_item = {
-                        'id': dir_path,
-                        'name': name,
-                        'path': dir_path,
-                        'mimeType': 'folder',
-                        'source': 'local',
-                        'description': '',
-                        'thumbnailLink': '',
-                        'thumbnailPath': '',
-                        'size': 0,
-                        'modifiedTime': modified,
-                        'createdTime': created,
-                        'folder_year': ano_caminho,
-                        'parentId': parent_id,
-                        'webContentLink': None,
-                    }
-                    items_batch.append(dir_item)
-                    total_processed += 1
-                    if len(items_batch) >= batch_size:
-                        self._flush_batch(items_batch)
-                        self.progress_update.emit(total_processed)
-                        self.update_status_signal.emit(
-                            f"Processados {total_processed} itens...")
-                for name in files:
+            try:
+                for root, dirs, files in walk_long_path(clean_scan, cancel_check=lambda: not self.is_running):
                     if not self.is_running:
                         break
-                    if name.lower() == 'desktop.ini':
-                        continue
-                    file_path = os.path.normcase(os.path.normpath(os.path.join(root, name)))
-                    parent_id = '' if root == scan_path else os.path.normcase(os.path.normpath(os.path.dirname(
-                        file_path)))
-
-
-                    try:
-                        size = os.path.getsize(file_path)
-                        modified = int(os.path.getmtime(file_path))
-                        created = int(os.path.getctime(file_path))
-                        ano_caminho = extrair_ano_banco_imagens(file_path) or 0
-                        if modified < 0:
-                            logging.warning(
-                                f"Aviso: Tempo de modificação negativo para {file_path}")
+                    root_key = os.path.normcase(os.path.normpath(root))
+                    for name in dirs:
+                        raw_dir = os.path.join(root, name)
+                        dir_path = os.path.normcase(os.path.normpath(raw_dir))
+                        parent_id = '' if root_key == norm_scan_key else os.path.normcase(os.path.normpath(os.path.dirname(
+                            dir_path)))
+                        try:
+                            st_d = os.stat(win_long_path(raw_dir))
+                            modified = int(st_d.st_mtime)
+                            created = int(st_d.st_ctime)
+                            ano_caminho = extrair_ano_banco_imagens(dir_path) or 0
+                            if modified < 0:
+                                logging.warning(
+                                    f"Aviso: Tempo de modificação negativo para {dir_path}")
+                                continue
+                        except (OSError, FileNotFoundError, PermissionError) as e:
+                            logging.error(f"Erro ao acessar pasta {dir_path}: {e}")
                             continue
-                    except (OSError, FileNotFoundError) as e:
-                        logging.error(
-                            f"Erro ao acessar arquivo {file_path}: {e}")
-                        continue
-                    file_item = {
-                        'id': file_path,
-                        'name': name,
-                        'path': file_path,
-                        'mimeType': 'file',
-                        'source': 'local',
-                        'description': '',
-                        'thumbnailLink': '',
-                        'thumbnailPath': '',
-                        'size': size,
-                        'modifiedTime': modified,
-                        'createdTime': created,
-                        'folder_year': ano_caminho,
-                        'parentId': parent_id,
-                        'webContentLink': None,
-                    }
-                    items_batch.append(file_item)
-                    total_processed += 1
-                    if len(items_batch) >= batch_size:
-                        self._flush_batch(items_batch)
-                        self.progress_update.emit(total_processed)
-                        self.update_status_signal.emit(
-                            f"Processados {total_processed} itens...")
+                        dir_item = {
+                            'id': dir_path,
+                            'name': name,
+                            'path': dir_path,
+                            'mimeType': 'folder',
+                            'source': 'local',
+                            'description': '',
+                            'thumbnailLink': '',
+                            'thumbnailPath': '',
+                            'size': 0,
+                            'modifiedTime': modified,
+                            'createdTime': created,
+                            'folder_year': ano_caminho,
+                            'parentId': parent_id,
+                            'webContentLink': None,
+                        }
+                        items_batch.append(dir_item)
+                        total_processed += 1
+                        if len(items_batch) >= batch_size:
+                            self._flush_batch(items_batch)
+                            self.progress_update.emit(total_processed)
+                            self.update_status_signal.emit(
+                                f"Processados {total_processed} itens...")
+                    for name in files:
+                        if not self.is_running:
+                            break
+                        if name.lower() == 'desktop.ini':
+                            continue
+                        raw_file = os.path.join(root, name)
+                        file_path = os.path.normcase(os.path.normpath(raw_file))
+                        parent_id = '' if root_key == norm_scan_key else os.path.normcase(os.path.normpath(os.path.dirname(
+                            file_path)))
+
+                        try:
+                            st_f = os.stat(win_long_path(raw_file))
+                            size = int(st_f.st_size)
+                            modified = int(st_f.st_mtime)
+                            created = int(st_f.st_ctime)
+                            ano_caminho = extrair_ano_banco_imagens(file_path) or 0
+                            if modified < 0:
+                                logging.warning(
+                                    f"Aviso: Tempo de modificação negativo para {file_path}")
+                                continue
+                        except (OSError, FileNotFoundError) as e:
+                            logging.error(
+                                f"Erro ao acessar arquivo {file_path}: {e}")
+                            continue
+                        file_item = {
+                            'id': file_path,
+                            'name': name,
+                            'path': file_path,
+                            'mimeType': 'file',
+                            'source': 'local',
+                            'description': '',
+                            'thumbnailLink': '',
+                            'thumbnailPath': '',
+                            'size': size,
+                            'modifiedTime': modified,
+                            'createdTime': created,
+                            'folder_year': ano_caminho,
+                            'parentId': parent_id,
+                            'webContentLink': None,
+                        }
+                        items_batch.append(file_item)
+                        total_processed += 1
+                        if len(items_batch) >= batch_size:
+                            self._flush_batch(items_batch)
+                            self.progress_update.emit(total_processed)
+                            self.update_status_signal.emit(
+                                f"Processados {total_processed} itens...")
+            except WalkCancelledError:
+                break
         if items_batch:
             self._flush_batch(items_batch)
             self.total_processed += len(items_batch)
@@ -220,7 +233,6 @@ class LocalScan(QObject):
                 time.sleep(1)
         raise RuntimeError(
             "Falha ao persistir lote no banco de dados após 3 tentativas")
-
 
     def stop(self):
         self.is_running = False

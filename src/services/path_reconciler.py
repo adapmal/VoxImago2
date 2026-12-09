@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import mimetypes
+import ntpath
 import os
 import re
 import shutil
@@ -515,7 +516,12 @@ def reconcile_moved_paths(
     if isinstance(scan_paths, str):
         scan_paths = [scan_paths]
 
-    valid_roots = [p for p in scan_paths if p and os.path.exists(p)]
+    from src.utils.exif_utils import WalkCancelledError, strip_win_long_path_prefix, walk_long_path, win_long_path
+    valid_roots = [
+        p for p in scan_paths if p
+        and ntpath.splitdrive(strip_win_long_path_prefix(p))[0].upper() != 'O:'
+        and os.path.isdir(win_long_path(p))
+    ]
     if not valid_roots:
         return {
             "relocated": 0,
@@ -557,49 +563,88 @@ def reconcile_moved_paths(
 
     disk_folders = {}  # canon_dir_path -> (name, canon_dir_path, parent_id, mtime, ctime)
     disk_files = {}    # canon_file_path -> (name, full_path, canon_file_path, parent_id, size, mtime, ctime)
+    incomplete_branches: set[str] = set()
+
+    def _mark_incomplete(bad_path: str, _exc: OSError | None = None) -> None:
+        if bad_path:
+            incomplete_branches.add(to_canonical_id(bad_path).rstrip('\\/'))
+
+    def _is_under_incomplete_branch(canon_path: str) -> bool:
+        if not incomplete_branches or not canon_path:
+            return False
+        norm_p = canon_path.rstrip('\\/')
+        for branch in incomplete_branches:
+            if norm_p == branch or norm_p.startswith(branch + '\\') or norm_p.startswith(branch + '/'):
+                return True
+        return False
+
+    def _abort_if_cancelled() -> None:
+        if cancel_check and cancel_check():
+            raise RuntimeError("Operação cancelada pelo usuário.")
+
+    scoped_roots = tuple(to_canonical_id(p).rstrip('\\/') for p in valid_roots)
+
+    def _within_scanned_scope(path):
+        normalized = to_canonical_id(path).rstrip('\\/')
+        # A raiz nao e emitida como subpasta pelo walk e nao pode ser removida.
+        return any(normalized.startswith(root + os.sep) for root in scoped_roots)
 
     scanned_count = 0
     for scan_root in valid_roots:
+        _abort_if_cancelled()
         canon_root = to_canonical_id(scan_root)
-        for root, dirs, files in os.walk(scan_root):
-            if cancel_check and cancel_check():
-                raise RuntimeError("Operação cancelada pelo usuário.")
-            canon_curr = to_canonical_id(root)
+        try:
+            for root, dirs, files in walk_long_path(
+                scan_root,
+                cancel_check=cancel_check,
+                onerror=_mark_incomplete,
+                raise_on_cancel=True,
+            ):
+                _abort_if_cancelled()
+                canon_curr = to_canonical_id(root)
 
-            for dname in dirs:
-                full_d = os.path.join(root, dname)
-                canon_d = to_canonical_id(full_d)
-                parent_d = "" if canon_curr == canon_root else canon_curr
-                try:
-                    st = os.stat(full_d)
-                    disk_folders[canon_d] = (dname, canon_d, parent_d, int(st.st_mtime), int(st.st_ctime))
-                except OSError:
-                    continue
+                for dname in dirs:
+                    _abort_if_cancelled()
+                    full_d = os.path.join(root, dname)
+                    canon_d = to_canonical_id(full_d)
+                    parent_d = "" if canon_curr == canon_root else canon_curr
+                    try:
+                        st = os.stat(win_long_path(full_d))
+                        disk_folders[canon_d] = (dname, canon_d, parent_d, int(st.st_mtime), int(st.st_ctime))
+                    except OSError as exc:
+                        _mark_incomplete(full_d, exc)
+                        continue
 
-            for fname in files:
-                if fname.lower() == "desktop.ini":
-                    continue
-                full_f = os.path.join(root, fname)
-                canon_f = to_canonical_id(full_f)
-                parent_f = "" if canon_curr == canon_root else canon_curr
-                try:
-                    st = os.stat(full_f)
-                    disk_files[canon_f] = (
-                        fname,
-                        full_f,
-                        canon_f,
-                        parent_f,
-                        int(st.st_size),
-                        int(st.st_mtime),
-                        int(st.st_ctime),
-                    )
-                except OSError:
-                    continue
+                for fname in files:
+                    _abort_if_cancelled()
+                    if fname.lower() == "desktop.ini":
+                        continue
+                    full_f = os.path.join(root, fname)
+                    canon_f = to_canonical_id(full_f)
+                    parent_f = "" if canon_curr == canon_root else canon_curr
+                    try:
+                        st = os.stat(win_long_path(full_f))
+                        disk_files[canon_f] = (
+                            fname,
+                            full_f,
+                            canon_f,
+                            parent_f,
+                            int(st.st_size),
+                            int(st.st_mtime),
+                            int(st.st_ctime),
+                        )
+                    except OSError as exc:
+                        _mark_incomplete(full_f, exc)
+                        continue
 
-                scanned_count += 1
-                if scanned_count % 5000 == 0 and progress_callback:
-                    pct = min(35, 5 + int(scanned_count / 4000))
-                    progress_callback(pct, f"Lendo disco: {scanned_count:,} arquivos encontrados...")
+                    scanned_count += 1
+                    if scanned_count % 5000 == 0 and progress_callback:
+                        pct = min(35, 5 + int(scanned_count / 4000))
+                        progress_callback(pct, f"Lendo disco: {scanned_count:,} arquivos encontrados...")
+        except WalkCancelledError:
+            raise RuntimeError("Operação cancelada pelo usuário.")
+
+    _abort_if_cancelled()
 
     if progress_callback:
         progress_callback(40, "Analisando registros do banco de dados...")
@@ -633,16 +678,20 @@ def reconcile_moved_paths(
 
         for row in all_local_rows:
             fid = row[0]
+            if not _within_scanned_scope(row[2] or fid):
+                continue
             mime = row[3]
             if mime == "folder":
                 db_folders[fid] = row
             else:
-                if fid in disk_files:
+                if fid in disk_files or _is_under_incomplete_branch(fid):
                     existing_db_files[fid] = row
                 else:
                     stale_db_files.append(row)
 
-        # 1. Reconciliar pastas (adicionar pastas novas e remover pastas inexistentes)
+        # 1. Reconciliar pastas (adicionar pastas novas e remover pastas comprovadamente inexistentes;
+        #    nunca remover pastas sob ramos com erro de leitura ou apos cancelamento!)
+        _abort_if_cancelled()
         new_folder_items = []
         for canon_d, (dname, _cd, parent_d, mtime, ctime) in disk_folders.items():
             if canon_d not in db_folders:
@@ -665,12 +714,15 @@ def reconcile_moved_paths(
                 })
 
         obsolete_folder_ids = [
-            fid for fid in db_folders if fid not in disk_folders
+            fid for fid in db_folders
+            if fid not in disk_folders and not _is_under_incomplete_branch(fid)
         ]
 
+        _abort_if_cancelled()
         if new_folder_items:
             indexer.save_files_in_batch(new_folder_items, source="local")
 
+        _abort_if_cancelled()
         if obsolete_folder_ids:
             fts_rowids_to_del = [
                 (fts_rowid_by_fid[fid],) for fid in obsolete_folder_ids if fid in fts_rowid_by_fid
@@ -869,6 +921,7 @@ def reconcile_moved_paths(
                 pct = min(88, 70 + int(18 * pos / max(1, len(relocations))))
                 progress_callback(pct, f"Preparando atualização: {pos:,}/{len(relocations):,} arquivos movidos...")
 
+        _abort_if_cancelled()
         if files_updates:
             if has_date_cols_batch:
                 cursor.executemany(
@@ -923,7 +976,7 @@ def reconcile_moved_paths(
             final_desc = target_desc if target_desc else old_desc
             final_tlink = trow[5] or srow[5] or ""
             final_tpath = trow[6] or srow[6] or ""
-            final_wlink = trow[11] or srow[11]
+            final_wlink = (trow[11] or "").strip() or (srow[11] or "").strip() or None
             final_star = max(int(trow[12] or 0), int(srow[12] or 0))
             final_rot = int(trow[13] or 0) if int(trow[13] or 0) else int(srow[13] or 0)
 
@@ -947,6 +1000,7 @@ def reconcile_moved_paths(
             ghosts_to_delete.append(old_fid)
             merged_count += 1
 
+        _abort_if_cancelled()
         if ghosts_to_delete:
             ghost_fts_rowids = [
                 (fts_rowid_by_fid[fid],) for fid in ghosts_to_delete if fid in fts_rowid_by_fid
@@ -990,6 +1044,7 @@ def reconcile_moved_paths(
                 "webContentLink": None,
             })
 
+        _abort_if_cancelled()
         if new_file_items:
             for i in range(0, len(new_file_items), 500):
                 indexer.save_files_in_batch(new_file_items[i:i + 500], source="local")
