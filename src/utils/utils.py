@@ -76,130 +76,55 @@ def extrair_ano_banco_imagens(path):
 
 def _win_short_path(path):
     """Resolve caminho curto 8.3 no Windows usando prefixo estendido \\\\?\\ (somente metadados)."""
-    if os.name != 'nt':
-        return None
-    try:
-        import ctypes
-        from ctypes import wintypes
-        from src.utils.exif_utils import strip_win_long_path_prefix, win_long_path
+    from src.utils.win_recycle import win_short_path
+    return win_short_path(path)
 
-        clean_in = strip_win_long_path_prefix(str(path))
-        clean = strip_win_long_path_prefix(os.path.abspath(win_long_path(clean_in)))
-        lp = ('\\\\?\\UNC\\' + clean[2:]) if clean.startswith('\\\\') else ('\\\\?\\' + clean)
-        k32 = ctypes.WinDLL('kernel32', use_last_error=True)
-        get_short = k32.GetShortPathNameW
-        get_short.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
-        get_short.restype = wintypes.DWORD
-        buf_size = get_short(lp, None, 0)
-        if not buf_size:
-            return None
-        buf = ctypes.create_unicode_buffer(buf_size)
-        written = get_short(lp, buf, buf_size)
-        if not written or written >= buf_size:
-            return None
-        return strip_win_long_path_prefix(buf.value)
-    except Exception:
-        return None
+
+def send_to_recycle_bin_detailed(path):
+    """
+    Envia arquivo ou pasta exclusivamente para a Lixeira nativa e retorna diagnóstico detalhado.
+    No Windows, usa somente COM IFileOperation + IFileOperationProgressSink com
+    FOFX_RECYCLEONDELETE, bloqueio prévio em PreDeleteItem quando TSF_DELETE_RECYCLE_IF_POSSIBLE
+    está ausente e confirmação por item em PostDeleteItem (psiNewlyCreated != NULL).
+    Nunca faz fallback para SHFileOperationW, send2trash legado ou exclusão definitiva.
+    """
+    if os.name == 'nt':
+        from src.utils.win_recycle import recycle_via_ifileoperation
+        return recycle_via_ifileoperation(path)
+
+    result = {
+        'ok': False,
+        'recycled_path': None,
+        'recycled_paths': [],
+        'pre_delete_flags': [],
+        'post_delete_events': [],
+        'blocked_permanent': False,
+        'aborted': False,
+        'aborted_hresult': None,
+        'hresult': None,
+        'error': '',
+    }
+    if not path or not os.path.exists(path):
+        result['error'] = 'Origem não encontrada.'
+        return result
+    try:
+        import send2trash
+        send2trash.send2trash(path)
+        if not os.path.exists(path):
+            result['ok'] = True
+            return result
+        result['error'] = 'Origem ainda presente após envio à lixeira.'
+    except Exception as exc:
+        result['error'] = str(exc)
+    return result
 
 
 def send_to_recycle_bin(path):
     """
-    Envia arquivos ou diretórios inteiros para a Lixeira do Windows nativa (nunca exclusão definitiva).
-    Suporta caminhos longos (>= 260 caracteres) usando prefixo estendido na verificação de existência
-    e resolução de caminho curto 8.3 / backend moderno para a Shell API.
-    Retorna True se foi movido com sucesso para a lixeira, ou False caso contrário.
+    Envia arquivos ou diretórios inteiros exclusivamente para a Lixeira nativa
+    (nunca exclusão definitiva). Retorna True apenas quando a reciclagem é confirmada.
     """
-    from src.utils.exif_utils import strip_win_long_path_prefix, win_long_path
-
-    if not path:
-        return False
-    clean_input = strip_win_long_path_prefix(str(path))
-    if not clean_input:
-        return False
-    lp_input = win_long_path(clean_input)
-    abs_path = strip_win_long_path_prefix(os.path.abspath(lp_input))
-    lp = win_long_path(abs_path)
-    if not os.path.exists(lp):
-        return False
-
-    shell_path = abs_path
-    shell_utf16_len = len(shell_path.encode('utf-16-le')) // 2
-    if os.name == 'nt' and (len(shell_path) >= 248 or shell_utf16_len >= 248):
-        short_path = _win_short_path(abs_path)
-        if short_path:
-            short_utf16_len = len(short_path.encode('utf-16-le')) // 2
-            if short_utf16_len < shell_utf16_len:
-                shell_path = short_path
-                shell_utf16_len = short_utf16_len
-    # Nunca enviar caminhos UNC para SHFileOperationW (Windows não tem Lixeira em UNC
-    # e FOF_NOCONFIRMATION apagaria definitivamente) nem caminhos >= MAX_PATH (260).
-    is_unc = shell_path.startswith('\\\\')
-    if os.name == 'nt' and not is_unc and shell_utf16_len < 260:
-        try:
-            import ctypes
-            from ctypes import wintypes
-
-            class SHFILEOPSTRUCTW(ctypes.Structure):
-                if ctypes.sizeof(ctypes.c_void_p) == 4:
-                    _pack_ = 1
-                _fields_ = [
-                    ("hwnd", wintypes.HWND),
-                    ("wFunc", wintypes.UINT),
-                    ("pFrom", wintypes.LPCWSTR),
-                    ("pTo", wintypes.LPCWSTR),
-                    ("fFlags", wintypes.WORD),
-                    ("fAnyOperationsAborted", wintypes.BOOL),
-                    ("hNameMappings", wintypes.LPVOID),
-                    ("lpszProgressTitle", wintypes.LPCWSTR),
-                ]
-
-            FO_DELETE = 0x0003
-            FOF_ALLOWUNDO = 0x0040
-            FOF_NOCONFIRMATION = 0x0010
-            FOF_SILENT = 0x0004
-            FOF_NOERRORUI = 0x0400
-
-            # Buffer UTF-16 com duplo terminador NUL (mantido vivo durante a chamada).
-            pfrom_buf = ctypes.create_unicode_buffer(shell_path, shell_utf16_len + 2)
-
-            fileop = SHFILEOPSTRUCTW()
-            fileop.hwnd = 0
-            fileop.wFunc = FO_DELETE
-            fileop.pFrom = ctypes.cast(pfrom_buf, wintypes.LPCWSTR)
-            fileop.pTo = None
-            fileop.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI
-            fileop.fAnyOperationsAborted = False
-            fileop.hNameMappings = None
-            fileop.lpszProgressTitle = None
-
-            shell32 = ctypes.WinDLL('shell32', use_last_error=True)
-            sh_op = shell32.SHFileOperationW
-            sh_op.argtypes = [ctypes.POINTER(SHFILEOPSTRUCTW)]
-            sh_op.restype = ctypes.c_int
-
-            res = sh_op(ctypes.byref(fileop))
-            if res == 0 and not fileop.fAnyOperationsAborted and not os.path.exists(lp):
-                return True
-        except Exception:
-            pass
-
-    try:
-        import send2trash
-        backend_mod = getattr(send2trash.send2trash, '__module__', '')
-        if os.name == 'nt':
-            if is_unc:
-                return False
-            # Se o caminho ainda exceder MAX_PATH (sem nome curto 8.3), não usar o backend
-            # legado (SHFileOperationW); somente o backend moderno (IFileOperation) é seguro.
-            if shell_utf16_len >= 260 and backend_mod.endswith('.legacy'):
-                return False
-        send2trash.send2trash(shell_path)
-        if not os.path.exists(lp):
-            return True
-    except Exception:
-        pass
-
-    return False
+    return bool(send_to_recycle_bin_detailed(path).get('ok'))
 
 
 def to_extended_path(path):

@@ -974,97 +974,203 @@ class ContextTests(unittest.TestCase):
         self.assertIsNone(self.catalog.find(long_src))
         self._assert_no_long_prefix_persisted()
 
-    def test_send_to_recycle_bin_long_path_uses_extended_exists_short_path_and_never_unlinks(self):
-        import ctypes
+    def _cleanup_test_recycled_item(self, recycled_path):
         import shutil
         from src.utils.exif_utils import win_long_path
-        from src.utils.utils import send_to_recycle_bin, _win_short_path
+        if not recycled_path or '$recycle.bin' not in recycled_path.lower():
+            return
+        base = os.path.basename(recycled_path)
+        if not base.upper().startswith('$R'):
+            return
+        lp = win_long_path(recycled_path)
+        if os.path.isdir(lp):
+            shutil.rmtree(lp, ignore_errors=True)
+        elif os.path.exists(lp):
+            try:
+                os.remove(lp)
+            except OSError:
+                pass
+        meta_path = os.path.join(os.path.dirname(recycled_path), '$I' + base[2:])
+        if os.path.exists(meta_path):
+            try:
+                os.remove(meta_path)
+            except OSError:
+                pass
 
-        long_dir = self._create_long_dir('LongRecycleRoot', depth=5)
-        long_file = os.path.join(long_dir, 'foto_para_lixeira_caminho_muito_longo_max_path.jpg')
+    @unittest.skipUnless(os.name == 'nt', 'Teste de integração da Lixeira nativa do Windows')
+    def test_win_recycle_bin_recycles_recoverably_with_post_delete_confirmation(self):
+        import ctypes
+        import threading
+        from src.utils.utils import send_to_recycle_bin_detailed
+        from src.utils.win_recycle import TSF_DELETE_RECYCLE_IF_POSSIBLE
+
+        # 1) Arquivo comum: chega em $Recycle.Bin com bytes intactos e metadado $I restaurável
+        short_file = os.path.join(self.temp.name, 'recuperavel_curto.jpg')
+        payload = b'voximago-recoverable-short-bytes-12345'
+        with open(short_file, 'wb') as fh:
+            fh.write(payload)
+
+        res = send_to_recycle_bin_detailed(short_file)
+        if res.get('recycled_path'):
+            self.addCleanup(self._cleanup_test_recycled_item, res['recycled_path'])
+        self.assertTrue(res['ok'], res)
+        self.assertFalse(res['blocked_permanent'])
+        self.assertFalse(res['aborted'])
+        self.assertTrue(any(f & TSF_DELETE_RECYCLE_IF_POSSIBLE for f in res['pre_delete_flags']))
+        self.assertFalse(os.path.exists(short_file))
+        rpath = res['recycled_path']
+        self.assertTrue(rpath and '$recycle.bin' in rpath.lower())
+        self.assertTrue(os.path.exists(rpath))
+        with open(rpath, 'rb') as fh:
+            self.assertEqual(payload, fh.read())
+        meta_i = os.path.join(os.path.dirname(rpath), '$I' + os.path.basename(rpath)[2:])
+        self.assertTrue(os.path.exists(meta_i))
+
+        # 2) Pasta com arquivo filho: reciclada inteira e recuperável
+        folder = os.path.join(self.temp.name, 'pasta_recuperavel')
+        os.makedirs(folder, exist_ok=True)
+        child_payload = b'child-inside-recycled-folder'
+        with open(os.path.join(folder, 'filho.jpg'), 'wb') as fh:
+            fh.write(child_payload)
+        res_dir = send_to_recycle_bin_detailed(folder)
+        if res_dir.get('recycled_path'):
+            self.addCleanup(self._cleanup_test_recycled_item, res_dir['recycled_path'])
+        self.assertTrue(res_dir['ok'], res_dir)
+        self.assertFalse(os.path.exists(folder))
+        self.assertTrue(os.path.isdir(res_dir['recycled_path']))
+        with open(os.path.join(res_dir['recycled_path'], 'filho.jpg'), 'rb') as fh:
+            self.assertEqual(child_payload, fh.read())
+
+        # 3) Thread MTA (RPC_E_CHANGED_MODE): delega para thread STA e confirma reciclagem
+        mta_file = os.path.join(self.temp.name, 'recuperavel_mta.jpg')
+        mta_payload = b'mta-thread-recycle-ok'
+        with open(mta_file, 'wb') as fh:
+            fh.write(mta_payload)
+        box = []
+
+        def run_from_mta():
+            ole32 = ctypes.WinDLL('ole32', use_last_error=True)
+            ole32.CoInitializeEx(None, 0x0)  # COINIT_MULTITHREADED
+            try:
+                box.append(send_to_recycle_bin_detailed(mta_file))
+            finally:
+                ole32.CoUninitialize()
+
+        t = threading.Thread(target=run_from_mta)
+        t.start()
+        t.join(timeout=15)
+        self.assertEqual(1, len(box))
+        res_mta = box[0]
+        if res_mta.get('recycled_path'):
+            self.addCleanup(self._cleanup_test_recycled_item, res_mta['recycled_path'])
+        self.assertTrue(res_mta['ok'], res_mta)
+        self.assertFalse(os.path.exists(mta_file))
+        with open(res_mta['recycled_path'], 'rb') as fh:
+            self.assertEqual(mta_payload, fh.read())
+
+    @unittest.skipUnless(os.name == 'nt', 'Teste de integração da Lixeira nativa do Windows')
+    def test_win_recycle_bin_blocks_permanent_delete_before_touching_files(self):
+        from src.utils.exif_utils import win_long_path
+        from src.utils.utils import send_to_recycle_bin_detailed
+        from src.utils.win_recycle import (
+            FOF_NO_UI, FOFX_EARLYFAILURE, recycle_via_ifileoperation,
+        )
+
+        # 1) Caminho >= 260 chars: Lixeira do Windows recusa e PreDeleteItem bloqueia antes de apagar
+        long_dir = self._create_long_dir('LongRecycleGuard', depth=5)
+        long_file = os.path.join(long_dir, 'foto_longa_nao_pode_ser_excluida_definitivamente.jpg')
         self.assertGreaterEqual(len(long_file), 260)
+        long_bytes = b'preserve-long-file-never-nuke'
         with open(win_long_path(long_file), 'wb') as fh:
-            fh.write(b'test-media')
+            fh.write(long_bytes)
 
-        # 1) Simula Windows sem LongPathsEnabled: os.path.exists falha em >= 260 sem prefixo \\?\
+        # Também comprova que a verificação de existência usa win_long_path (mesmo sem LongPathsEnabled)
         real_exists = os.path.exists
-        real_remove = os.remove
         seen_exists = []
 
-        def strict_max_path_exists(p):
+        def strict_exists(p):
             seen_exists.append(p)
-            if os.name == 'nt' and isinstance(p, str) and not p.startswith('\\\\?\\') and len(p) >= 260:
+            if isinstance(p, str) and not p.startswith('\\\\?\\') and len(p) >= 260:
                 return False
             return real_exists(p)
 
-        captured = {}
-        real_windll = ctypes.WinDLL
+        with patch('os.path.exists', side_effect=strict_exists):
+            res_long = send_to_recycle_bin_detailed(long_file)
+        self.assertFalse(res_long['ok'])
+        self.assertTrue(res_long['blocked_permanent'])
+        self.assertTrue(res_long['aborted'])
+        self.assertIsNone(res_long['recycled_path'])
+        self.assertTrue(any(str(p).startswith('\\\\?\\') for p in seen_exists))
+        self.assertTrue(real_exists(win_long_path(long_file)))
+        with open(win_long_path(long_file), 'rb') as fh:
+            self.assertEqual(long_bytes, fh.read())
 
-        def fake_windll(name, *args, **kwargs):
-            if str(name).lower() == 'shell32':
-                class FakeShell32:
-                    class _ShOp:
-                        argtypes = None
-                        restype = None
+        # 2) Pasta curta contendo filho >= 260 chars: PreDeleteItem bloqueia subitem sem apagar nada
+        deep_dir = self._create_long_dir('ShortRootDeepChild', depth=5)
+        short_root = os.path.join(str(self.root), 'ShortRootDeepChild')
+        self.assertLess(len(short_root), 260)
+        deep_child = os.path.join(deep_dir, 'filho_profundo_preservado.jpg')
+        self.assertGreaterEqual(len(deep_child), 260)
+        with open(win_long_path(deep_child), 'wb') as fh:
+            fh.write(b'keep-deep-child')
+        res_deep = send_to_recycle_bin_detailed(short_root)
+        self.assertFalse(res_deep['ok'])
+        self.assertTrue(res_deep['blocked_permanent'])
+        self.assertTrue(real_exists(win_long_path(short_root)))
+        self.assertTrue(real_exists(win_long_path(deep_child)))
 
-                        def __call__(self_op, op_ptr):
-                            op = op_ptr._obj
-                            captured['wFunc'] = op.wFunc
-                            captured['fFlags'] = op.fFlags
-                            captured['pFrom'] = op.pFrom
-                            # Simula o Windows movendo para a Lixeira (remove do caminho original)
-                            real_remove(win_long_path(long_file))
-                            return 0
+        # 3) Mesmo com flags de exclusão permanente forçadas, PreDeleteItem cancela ANTES de excluir
+        guarded_file = os.path.join(self.temp.name, 'protegido_contra_nuke.jpg')
+        with open(guarded_file, 'wb') as fh:
+            fh.write(b'never-permanent-delete')
+        res_perm = recycle_via_ifileoperation(guarded_file, operation_flags=FOF_NO_UI | FOFX_EARLYFAILURE)
+        self.assertFalse(res_perm['ok'])
+        self.assertTrue(res_perm['blocked_permanent'])
+        self.assertTrue(res_perm['aborted'])
+        self.assertIsNone(res_perm['recycled_path'])
+        self.assertTrue(os.path.exists(guarded_file))
+        with open(guarded_file, 'rb') as fh:
+            self.assertEqual(b'never-permanent-delete', fh.read())
 
-                    SHFileOperationW = _ShOp()
-                return FakeShell32()
-            return real_windll(name, *args, **kwargs)
+        # 4) Arquivo travado por outro handle falha sem excluir
+        locked_file = os.path.join(self.temp.name, 'travado_em_uso.jpg')
+        with open(locked_file, 'wb') as fh:
+            fh.write(b'in-use')
+            fh.flush()
+            res_locked = send_to_recycle_bin_detailed(locked_file)
+        self.assertFalse(res_locked['ok'])
+        self.assertIsNone(res_locked['recycled_path'])
+        self.assertTrue(os.path.exists(locked_file))
 
-        if os.name == 'nt':
-            short_resolved = _win_short_path(long_file)
-            self.assertTrue(short_resolved and len(short_resolved) < 260)
+        # 5) Caminho UNC é bloqueado previamente sem chamar COM
+        with patch('os.path.exists', return_value=True), \
+             patch('src.utils.win_recycle._get_com_dlls', side_effect=AssertionError('Não chamar COM em UNC')):
+            res_unc = send_to_recycle_bin_detailed(r'\\servidor\compartilhamento\foto.jpg')
+        self.assertFalse(res_unc['ok'])
+        self.assertTrue(res_unc['blocked_permanent'])
 
-        with patch('os.path.exists', side_effect=strict_max_path_exists), \
-             patch('ctypes.WinDLL', side_effect=fake_windll), \
-             patch('os.remove', side_effect=AssertionError('Nunca usar os.remove na Lixeira')), \
-             patch('os.unlink', side_effect=AssertionError('Nunca usar os.unlink na Lixeira')), \
-             patch('shutil.rmtree', side_effect=AssertionError('Nunca usar shutil.rmtree na Lixeira')):
-            ok = send_to_recycle_bin(long_file)
+        # 6) Falha em GetAnyOperationsAborted não declara sucesso e preserva diagnóstico para conferência
+        from src.utils.win_recycle import E_FAIL
+        aborted_fail_file = os.path.join(self.temp.name, 'falha_get_aborted.jpg')
+        with open(aborted_fail_file, 'wb') as fh:
+            fh.write(b'diagnostic-preserved')
+        with patch('src.utils.win_recycle._query_any_operations_aborted', return_value=(E_FAIL, None)):
+            res_aborted_err = send_to_recycle_bin_detailed(aborted_fail_file)
+        if res_aborted_err.get('recycled_path'):
+            self.addCleanup(self._cleanup_test_recycled_item, res_aborted_err['recycled_path'])
+        self.assertFalse(res_aborted_err['ok'])
+        self.assertIsNone(res_aborted_err['aborted'])
+        self.assertEqual(E_FAIL, res_aborted_err['aborted_hresult'])
+        self.assertIn('GetAnyOperationsAborted', res_aborted_err['error'])
+        self.assertTrue(res_aborted_err['recycled_path'])
+        self.assertTrue(res_aborted_err['post_delete_events'])
 
-        self.assertTrue(ok)
-        self.assertFalse(real_exists(win_long_path(long_file)))
-        if os.name == 'nt':
-            self.assertTrue(any(str(p).startswith('\\\\?\\') for p in seen_exists))
-            self.assertEqual(0x0003, captured['wFunc'])  # FO_DELETE
-            self.assertTrue(captured['fFlags'] & 0x0040)  # FOF_ALLOWUNDO
-            self.assertNotIn('\\\\?\\', captured['pFrom'])
-            self.assertLess(len(captured['pFrom']), 260)
-
-        # 2) Sem caminho curto 8.3 e com send2trash legado: falha com segurança sem apagar definitivamente
-        long_file2 = os.path.join(long_dir, 'foto_sem_nome_curto_nao_apagar_definitivo.jpg')
-        with open(win_long_path(long_file2), 'wb') as fh:
-            fh.write(b'preserve-me')
-        fake_legacy = Mock()
-        fake_legacy.__module__ = 'send2trash.win.legacy'
-        with patch('src.utils.utils._win_short_path', return_value=None), \
-             patch('send2trash.send2trash', fake_legacy), \
-             patch('os.remove', side_effect=AssertionError('Nunca apagar definitivamente')), \
-             patch('os.unlink', side_effect=AssertionError('Nunca apagar definitivamente')):
-            ok2 = send_to_recycle_bin(long_file2)
-        if os.name == 'nt':
-            self.assertFalse(ok2)
-            fake_legacy.assert_not_called()
-            self.assertTrue(real_exists(win_long_path(long_file2)))
-
-        # 3) Caminho UNC nunca usa SHFileOperationW (evita exclusão definitiva silenciosa)
-        if os.name == 'nt':
-            with patch('os.path.exists', return_value=True), \
-                 patch('ctypes.WinDLL', side_effect=AssertionError('Não chamar SHFileOperationW em UNC')):
-                self.assertFalse(send_to_recycle_bin(r'\\servidor\compartilhamento\foto.jpg'))
-
-    def test_long_path_delete_action_uses_recycle_bin_and_blocks_if_recycle_fails(self):
+    def test_long_path_delete_action_blocks_without_permanent_delete_and_short_delete_recycles(self):
         from src.utils.exif_utils import win_long_path
+        from src.utils.utils import send_to_recycle_bin_detailed
 
+        # 1) Na fila contextual, exclusão de caminho >= 260 chars bloqueia com segurança
+        #    (usando a implementação REAL no Windows, sem mocks!) e preserva o arquivo intacto
         long_dir = self._create_long_dir('LongDeleteRoot', depth=5)
         long_file = os.path.join(long_dir, 'foto_exclusao_fila_caminho_muito_longo_max_path.jpg')
         self.assertGreaterEqual(len(long_file), 260)
@@ -1085,51 +1191,82 @@ class ContextTests(unittest.TestCase):
             size='10',
         )
 
-        delete_item = self.item('delete', '', long_file)
-        self.save(delete_item)
+        delete_long = self.item('delete', '', long_file)
+        self.save(delete_long)
 
-        # 1) Se send_to_recycle_bin falhar, bloqueia sem exclusão definitiva e preserva o arquivo
-        with patch('src.utils.utils.send_to_recycle_bin', return_value=False) as mock_fail, \
-             patch('builtins.open', side_effect=AssertionError('Não deve abrir mídia')):
-            res_fail = self.run_items(delete_item)
+        if os.name == 'nt':
+            with patch('builtins.open', side_effect=AssertionError('Não deve abrir mídia')):
+                res_fail = self.run_items(delete_long)
+        else:
+            with patch('src.utils.utils.send_to_recycle_bin', return_value=False), \
+                 patch('builtins.open', side_effect=AssertionError('Não deve abrir mídia')):
+                res_fail = self.run_items(delete_long)
+
         self.assertEqual(0, res_fail['completed'])
         self.assertTrue(res_fail['errors'])
         self.assertIn('lixeira', res_fail['errors'][0].lower())
-        mock_fail.assert_called_once_with(long_file)
-        self.assertNotIn('\\\\?\\', mock_fail.call_args[0][0])
         self.assertTrue(os.path.exists(win_long_path(long_file)))
-        self.assertEqual('applying', self.store.operation(delete_item.operation_id)['state'])
+        self.assertEqual('applying', self.store.operation(delete_long.operation_id)['state'])
 
-        # 2) release_unapplied reconhece que o arquivo ainda existe via win_long_path e libera nova tentativa
+        # release_unapplied reconhece via win_long_path que o arquivo continua no disco e libera
         engine = ContextEngine(self.store, self.catalog, self.cloud, self.cfg)
-        rel = engine.release_unapplied([delete_item.operation_id])
+        rel = engine.release_unapplied([delete_long.operation_id])
         self.assertEqual(1, rel['released'])
         self.assertEqual([], rel['errors'])
-
-        # 3) Quando a Lixeira funciona, conclui sem prefixo \\?\ no catálogo nem na fila
-        recycle_calls = []
-        recycled_dest = os.path.join(self.temp.name, 'recycled_probe.jpg')
-
-        def fake_recycle(p):
-            recycle_calls.append(p)
-            os.rename(win_long_path(p), recycled_dest)
-            return True
-
-        with patch('src.utils.utils.send_to_recycle_bin', side_effect=fake_recycle), \
-             patch('builtins.open', side_effect=AssertionError('Não deve abrir mídia')):
-            res_apply = self.run_items(delete_item)
-        self.assertEqual(1, res_apply['applied'])
-        self.assertEqual([long_file], recycle_calls)
-        self.assertFalse(os.path.exists(win_long_path(long_file)))
-        self.assertTrue(os.path.exists(recycled_dest))
-        self.assertIsNone(self.catalog.find(long_file))
-
-        self.cloud.files['drive-long-del']['trashed'] = True
-        res_done = self.run_items(check=True)
-        self.assertEqual(1, res_done['completed'])
-        self.assertEqual([], res_done['errors'])
-        self.assertEqual([], self.store.load())
         self._assert_no_long_prefix_persisted()
+
+        # 2) Exclusão real (< 260 chars) na fila contextual envia para a Lixeira real e confirma recuperabilidade
+        if os.name == 'nt':
+            short_file = os.path.join(str(self.root), '2024', 'foto_excluir_real_lixeira.jpg')
+            os.makedirs(os.path.dirname(short_file), exist_ok=True)
+            short_bytes = b'real-queue-recycle-bytes'
+            with open(short_file, 'wb') as fh:
+                fh.write(short_bytes)
+            with self.catalog.conn:
+                self.catalog.conn.execute(
+                    'INSERT INTO files VALUES (?,?,?,?,?,?,?,?,?,?,?)',
+                    (norm(short_file), os.path.basename(short_file), norm(short_file), 'local',
+                     'Brasil', norm(os.path.dirname(short_file)), 'image/jpeg', '', len(short_bytes), 0, ''),
+                )
+            self.cloud.files['drive-short-del'] = dict(
+                id='drive-short-del',
+                path=short_file,
+                name=os.path.basename(short_file),
+                description='Brasil',
+                size=str(len(short_bytes)),
+            )
+            delete_short = self.item('delete', '', short_file)
+            self.save(delete_short)
+
+            captured_details = []
+            real_detailed = send_to_recycle_bin_detailed
+
+            def spy_detailed(p):
+                out = real_detailed(p)
+                captured_details.append(out)
+                if out.get('recycled_path'):
+                    self.addCleanup(self._cleanup_test_recycled_item, out['recycled_path'])
+                return out
+
+            with patch('src.utils.utils.send_to_recycle_bin_detailed', side_effect=spy_detailed), \
+                 patch('builtins.open', side_effect=AssertionError('Não deve abrir mídia')):
+                res_apply = self.run_items(delete_short)
+
+            self.assertEqual(1, res_apply['applied'])
+            self.assertEqual(1, len(captured_details))
+            self.assertTrue(captured_details[0]['ok'])
+            rpath = captured_details[0]['recycled_path']
+            self.assertTrue(rpath and os.path.exists(rpath))
+            with open(rpath, 'rb') as fh:
+                self.assertEqual(short_bytes, fh.read())
+            self.assertFalse(os.path.exists(short_file))
+            self.assertIsNone(self.catalog.find(short_file))
+
+            self.cloud.files['drive-short-del']['trashed'] = True
+            res_done = self.run_items(check=True)
+            self.assertEqual(1, res_done['completed'])
+            self.assertEqual([], res_done['errors'])
+            self._assert_no_long_prefix_persisted()
 
 
 if __name__ == '__main__':
