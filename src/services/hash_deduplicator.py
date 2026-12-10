@@ -717,7 +717,7 @@ class DriveCatalog:
             raise ValueError('Drive não forneceu ETag nem pela API de compatibilidade; grupo bloqueado sem alterações.')
         return dict(item, _etag=etag, _write_api='v2')
 
-    def update(self, item, **kwargs):
+    def prepare_update_request(self, item, **kwargs):
         guarded = self.prepare_write(item)
         if guarded.get('_write_api') == 'v2':
             body = dict(kwargs.pop('body', {}))
@@ -733,7 +733,10 @@ class DriveCatalog:
             request = self.service.files().update(fileId=item['id'], supportsAllDrives=True,
                                                    fields=META_FIELDS, **kwargs)
         request.headers['If-Match'] = guarded['_etag']
-        return request.execute()  # Não repetir automaticamente após timeout.
+        return request
+
+    def update(self, item, **kwargs):
+        return self.prepare_update_request(item, **kwargs).execute()  # Não repetir automaticamente após timeout.
 
 
 def form_groups(items, mode, folders, references, roots):

@@ -135,8 +135,8 @@ class MigrationTests(unittest.TestCase):
         self.queue.start()
         self.addCleanup(self.queue.stop)
 
-    def scan(self):
-        return self.engine.scan('source', 'destination')
+    def scan(self, **kwargs):
+        return self.engine.scan('source', 'destination', **kwargs)
 
     def execute(self, plan, ids=None):
         return self.engine.execute(plan['id'], ids if ids is not None else [r['source']['id'] for r in plan['items']])
@@ -671,6 +671,216 @@ class MigrationTests(unittest.TestCase):
         self.assertIn('412', r2['errors'][0])
         self.assertEqual(['nested'], self.drive.items['child']['parents'])
 
+    def test_no_shortcuts_mode_imports_and_archives_duplicates_without_creating_shortcuts(self):
+        self.drive.photo('existing', 'original.jpg', 'destination')
+        plan = self.scan(create_shortcuts=False)
+        self.assertFalse(plan['create_shortcuts'])
+        self.drive.writes.clear()
+        result = self.execute(plan)
+        self.assertEqual([], result['errors'])
+        self.assertEqual((1, 1), (result['imported'], result['duplicates']))
+        self.assertEqual([], self.shortcuts())
+        self.assertFalse(any(w[0] == 'create' and w[2].get('mimeType') == SHORTCUT for w in self.drive.writes))
+        self.assertEqual('archive', self.drive.items['photo']['driveId'])
+        self.assertEqual('bank', self.drive.items['child']['driveId'])
+        self.assertEqual('tags origem', self.drive.items['child']['description'])
+        self.assertEqual(['completed', 'completed'], [r['state'] for r in self.load(plan)['items']])
+
+    def test_no_shortcuts_mode_does_not_require_source_can_add_children(self):
+        self.drive.items['source']['capabilities']['canAddChildren'] = False
+        self.drive.items['nested']['capabilities']['canAddChildren'] = False
+        with self.assertRaisesRegex(ValueError, 'criar arquivos nesta pasta'):
+            self.scan(create_shortcuts=True)
+        plan = self.scan(create_shortcuts=False)
+        self.assertTrue(all(not r.get('error') for r in plan['items']))
+        res = self.execute(plan)
+        self.assertEqual([], res['errors'])
+        self.assertEqual(2, res['imported'])
+        self.assertEqual([], self.shortcuts())
+
+    def test_no_shortcuts_mode_timeout_reconciles_and_blocks_external_unrecorded_move(self):
+        plan = self.scan(create_shortcuts=False)
+        self.drive.fail_move_after = True
+        r1 = self.execute(plan, ['photo'])
+        self.assertTrue(r1['errors'])
+        self.assertEqual('bank', self.drive.items['photo']['driveId'])
+        moves_after_first = len([w for w in self.drive.writes if w[0] == 'move'])
+        r2 = self.execute(plan, ['photo'])
+        self.assertEqual([], r2['errors'])
+        self.assertEqual(1, r2['completed'])
+        self.assertEqual(moves_after_first, len([w for w in self.drive.writes if w[0] == 'move']))
+        self.assertEqual([], self.shortcuts())
+
+        # Movimentação externa não registrada (move_attempted ausente) continua bloqueada!
+        source_dest = next(
+            v['id'] for v in self.drive.items.values()
+            if v.get('name') == 'Fotos Maria' and v.get('driveId') == 'bank'
+        )
+        self.drive.folder('ext_nested', 'Viagens', source_dest, 'bank')
+        self.drive.items['ext_nested']['appProperties'] = {
+            MARKER: self.engine.key('folder', 'nested', source_dest)
+        }
+        self.drive.items['child']['parents'] = ['ext_nested']
+        self.drive.items['child']['driveId'] = 'bank'
+        r3 = self.execute(plan, ['child'])
+        self.assertTrue(r3['errors'])
+        self.assertIn('Movimentação externa não registrada', r3['errors'][0])
+
+    def test_no_shortcuts_mode_preserves_change_duplicate_and_etag_guards(self):
+        plan = self.scan(create_shortcuts=False)
+        # 1) Alteração na origem bloqueia
+        self.drive.items['photo']['description'] = 'editada'
+        r1 = self.execute(plan, ['photo'])
+        self.assertTrue(r1['errors'])
+        self.assertEqual(['source'], self.drive.items['photo']['parents'])
+        # 2) Nova duplicata no Banco após a análise bloqueia
+        self.drive.photo('new-copy', 'nova.jpg', 'destination', md5='b' * 32)
+        r2 = self.execute(plan, ['child'])
+        self.assertTrue(r2['errors'])
+        self.assertIn('Surgiu outra cópia', r2['errors'][0])
+        self.assertEqual(['nested'], self.drive.items['child']['parents'])
+        # 3) Explicit HTTP 412 rejection clears move_attempted so later external move stays blocked
+        plan2 = self.scan(create_shortcuts=False)
+        real_update = self.drive.update
+        def fail_412(fileId, addParents, removeParents, body, **kwargs):
+            def perform(_):
+                raise HttpError(Response({'status': 412}), b'{"error":{"message":"Precondition Failed"}}')
+            return Request(perform)
+        with patch.object(self.drive, 'update', side_effect=fail_412):
+            r3 = self.execute(plan2, ['photo'])
+        self.assertTrue(r3['errors'])
+        self.assertEqual([], r3['uncertain_moves'])
+        reloaded = self.load(plan2)['items'][0]
+        self.assertFalse(reloaded.get('move_attempted'))
+        self.assertFalse(reloaded.get('move_uncertain'))
+        self.assertEqual('rejected', reloaded.get('move_error_phase'))
+
+    def test_no_shortcuts_duplicate_blocks_before_move_if_keeper_trashed_during_preparation(self):
+        # 1) Cópia preservada enviada à Lixeira durante consultas preparatórias (destination_names)
+        self.drive.photo('existing', 'original.jpg', 'destination')
+        plan = self.scan(create_shortcuts=False)
+        self.drive.writes.clear()
+        real_dest_names = self.engine.destination_names
+
+        def trash_keeper_during_dest_names(parent, drive, refresh=False):
+            names = real_dest_names(parent, drive, refresh=refresh)
+            if drive == 'archive':
+                self.drive.items['existing']['trashed'] = True
+            return names
+
+        with patch.object(self.engine, 'destination_names', side_effect=trash_keeper_during_dest_names):
+            r1 = self.execute(plan, ['photo'])
+        self.assertTrue(r1['errors'])
+        self.assertIn('Movimento bloqueado', r1['errors'][0])
+        self.assertEqual([], r1['uncertain_moves'])
+        self.assertEqual([], [w for w in self.drive.writes if w[0] == 'move'])
+        self.assertEqual(['source'], self.drive.items['photo']['parents'])
+        self.assertIsNone(self.drive.items['photo']['driveId'])
+        reloaded1 = self.load(plan)['items'][0]
+        self.assertFalse(reloaded1.get('move_attempted'))
+        self.assertEqual('prepare', reloaded1.get('move_error_phase'))
+
+        # 2) Cópia preservada enviada à Lixeira durante a preparação do ETag (prepare_write)
+        self.drive.items['existing']['trashed'] = False
+        real_prepare = self.engine.api.prepare_write
+
+        def trash_keeper_during_prepare_write(item):
+            guarded = real_prepare(item)
+            self.drive.items['existing']['trashed'] = True
+            return guarded
+
+        with patch.object(self.engine.api, 'prepare_write', side_effect=trash_keeper_during_prepare_write):
+            r2 = self.execute(plan, ['photo'])
+        self.assertTrue(r2['errors'])
+        self.assertIn('Movimento bloqueado', r2['errors'][0])
+        self.assertEqual([], [w for w in self.drive.writes if w[0] == 'move'])
+        self.assertEqual(['source'], self.drive.items['photo']['parents'])
+
+    def test_no_shortcuts_preparatory_etag_failure_distinguished_and_blocks_external_move(self):
+        plan = self.scan(create_shortcuts=False)
+        self.drive.writes.clear()
+
+        # Falha preparatória ao obter ETag: nenhuma escrita enviada -> move_attempted permanece False
+        with patch.object(
+            self.engine.api,
+            'prepare_write',
+            side_effect=ValueError('Drive não forneceu ETag; operação bloqueada.'),
+        ):
+            r1 = self.execute(plan, ['photo'])
+        self.assertTrue(r1['errors'])
+        self.assertEqual([], r1['uncertain_moves'])
+        self.assertEqual([], [w for w in self.drive.writes if w[0] == 'move'])
+        reloaded = self.load(plan)['items'][0]
+        self.assertEqual('error', reloaded['state'])
+        self.assertFalse(reloaded.get('move_attempted'))
+        self.assertFalse(reloaded.get('move_uncertain'))
+        self.assertEqual('prepare', reloaded.get('move_error_phase'))
+
+        # Movimentação externa posterior NÃO pode ser reconciliada como tentativa própria
+        mirrored_root = next(
+            v['id'] for v in self.drive.items.values()
+            if v.get('name') == 'Fotos Maria' and v.get('driveId') == 'bank'
+        )
+        self.drive.items['photo']['parents'] = [mirrored_root]
+        self.drive.items['photo']['driveId'] = 'bank'
+        r2 = self.execute(plan, ['photo'])
+        self.assertEqual(0, r2['completed'])
+        self.assertTrue(r2['errors'])
+        self.assertIn('Movimentação externa não registrada', r2['errors'][0])
+        self.assertEqual('error', self.load(plan)['items'][0]['state'])
+
+        # Em contraste, timeout APÓS envio real marca move_attempted/move_uncertain e reconcilia na retomada
+        self.drive.fail_move_after = True
+        r3 = self.execute(plan, ['child'])
+        self.assertTrue(r3['errors'])
+        self.assertEqual(['child'], r3['uncertain_moves'])
+        child_row = self.load(plan)['items'][1]
+        self.assertTrue(child_row.get('move_attempted'))
+        self.assertTrue(child_row.get('move_uncertain'))
+        self.assertEqual('uncertain_send', child_row.get('move_error_phase'))
+
+        moves_before = len([w for w in self.drive.writes if w[0] == 'move'])
+        r4 = self.execute(plan, ['child'])
+        self.assertEqual([], r4['errors'])
+        self.assertEqual([], r4['uncertain_moves'])
+        self.assertEqual(1, r4['completed'])
+        self.assertEqual(moves_before, len([w for w in self.drive.writes if w[0] == 'move']))
+        child_done = self.load(plan)['items'][1]
+        self.assertEqual('completed', child_done['state'])
+        self.assertFalse(child_done.get('move_uncertain'))
+
+    def test_no_shortcuts_retry_with_file_still_at_source_clears_stale_move_attempted_on_prepare_error(self):
+        plan = self.scan(create_shortcuts=False)
+        # 1) Timeout pós-envio sem que o movimento tenha chegado ao Drive (arquivo permanece na origem)
+        def timeout_before_move(fileId, addParents, removeParents, body, **kwargs):
+            return Request(lambda _: (_ for _ in ()).throw(TimeoutError('rede caiu antes do servidor')))
+
+        with patch.object(self.drive, 'update', side_effect=timeout_before_move):
+            r1 = self.execute(plan, ['photo'])
+        self.assertEqual(['photo'], r1['uncertain_moves'])
+        self.assertTrue(self.load(plan)['items'][0].get('move_attempted'))
+        self.assertEqual(['source'], self.drive.items['photo']['parents'])
+
+        # 2) Retomada confirma arquivo ainda na origem e falha na preparação do ETag -> limpa move_attempted
+        with patch.object(self.engine.api, 'prepare_write', side_effect=TimeoutError('etag falhou')):
+            r2 = self.execute(plan, ['photo'])
+        self.assertEqual([], r2['uncertain_moves'])
+        reloaded = self.load(plan)['items'][0]
+        self.assertFalse(reloaded.get('move_attempted'))
+        self.assertFalse(reloaded.get('move_uncertain'))
+        self.assertEqual('prepare', reloaded.get('move_error_phase'))
+
+        # 3) Movimentação externa posterior fica bloqueada
+        mirrored_root = next(
+            v['id'] for v in self.drive.items.values()
+            if v.get('name') == 'Fotos Maria' and v.get('driveId') == 'bank'
+        )
+        self.drive.items['photo']['parents'] = [mirrored_root]
+        self.drive.items['photo']['driveId'] = 'bank'
+        r3 = self.execute(plan, ['photo'])
+        self.assertTrue(r3['errors'])
+        self.assertIn('Movimentação externa não registrada', r3['errors'][0])
+
 
 class MigrationDialogTests(unittest.TestCase):
     @classmethod
@@ -882,6 +1092,29 @@ class MigrationDialogTests(unittest.TestCase):
         self.assertEqual('foto 10:30?.jpg', shortcuts['slash_photo'])
         self.assertEqual('NUL.foto.jpg', shortcuts['nul_multi'])
         self.assertEqual('x' * 255 + '.jpg  ', shortcuts['long_space'])
+
+    def test_dialog_create_shortcuts_checkbox_defaults_true_and_requires_reanalysis(self):
+        self.assertTrue(self.dialog.create_shortcuts.isChecked())
+        p_with = self.fx.scan(create_shortcuts=True)
+        self.dialog._set_plan(p_with)
+        self.dialog.access.setChecked(True)
+        self.assertTrue(self.dialog.execute.isEnabled())
+        self.assertIn('com atalhos na origem', self.dialog.status.text())
+
+        # Desmarcar exige nova análise antes de executar
+        self.dialog.create_shortcuts.setChecked(False)
+        self.assertFalse(self.dialog.execute.isEnabled())
+        self.dialog.create_shortcuts.setChecked(True)
+        self.assertTrue(self.dialog.execute.isEnabled())
+
+        # Abrir plano salvo no modo sem atalhos restaura a caixinha desmarcada e libera execução
+        p_without = self.fx.scan(create_shortcuts=False)
+        self.dialog._histories(select_job=p_without['id'])
+        self.dialog._resume()
+        self.assertEqual(p_without['id'], self.dialog.plan['id'])
+        self.assertFalse(self.dialog.create_shortcuts.isChecked())
+        self.assertIn('SEM atalhos na origem', self.dialog.status.text())
+        self.assertTrue(self.dialog.execute.isEnabled())
 
 
 if __name__ == '__main__':

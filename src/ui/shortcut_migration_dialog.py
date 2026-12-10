@@ -27,7 +27,7 @@ class ShortcutMigrationDialog(QDialog):
         self.page = 0
         self.worker = self.thread = None
         self.busy = self.maintenance = False
-        self.setWindowTitle('Incorporar Meu Drive ao Banco de Imagens — manter atalhos')
+        self.setWindowTitle('Incorporar Meu Drive ao Banco de Imagens')
         self.resize(1140, 760)
         layout = QVBoxLayout(self)
         note = QLabel(
@@ -46,6 +46,15 @@ class ShortcutMigrationDialog(QDialog):
         form.addRow('Pasta de origem — Meu Drive:', self.source)
         form.addRow('Pasta de destino — Banco de Imagens:', self.destination)
         layout.addLayout(form)
+        self.create_shortcuts = QCheckBox(
+            'Criar atalhos na pasta de origem (preserva a organização antiga; desmarcar acelera a incorporação)'
+        )
+        self.create_shortcuts.setChecked(True)
+        self.create_shortcuts.setToolTip(
+            'Marcado (padrão): cria um atalho na pasta de origem apontando para cada arquivo incorporado ou duplicado. '
+            'Desmarcado: move os arquivos diretamente para o destino (e duplicatas para APAGAR) sem criar atalhos na origem.'
+        )
+        layout.addWidget(self.create_shortcuts)
         layout.addWidget(QLabel('Duplicatas → _TestesBanco / Banco_Apagado / APAGAR (sem exclusão definitiva).'))
         rules = QLabel(
             'O destino receberá uma pasta com o nome da origem e suas subpastas. Colisões '
@@ -130,6 +139,7 @@ class ShortcutMigrationDialog(QDialog):
         self.mark_selected.clicked.connect(lambda: self.table.set_selected_checked(True))
         self.unmark_selected.clicked.connect(lambda: self.table.set_selected_checked(False))
         self.access.toggled.connect(self._buttons)
+        self.create_shortcuts.toggled.connect(self._buttons)
         self.table.itemChanged.connect(self._checked)
         self.table.cellDoubleClicked.connect(self._open_target)
         self.source.textChanged.connect(self._buttons)
@@ -169,6 +179,14 @@ class ShortcutMigrationDialog(QDialog):
         self.plan = plan
         self.source.setText(plan['source']['id'])
         self.destination.setText(plan['destination']['id'])
+        plan_shortcuts = bool(plan.get('create_shortcuts', True))
+        self.create_shortcuts.blockSignals(True)
+        self.create_shortcuts.setChecked(plan_shortcuts)
+        self.create_shortcuts.blockSignals(False)
+        self.table.setHorizontalHeaderItem(
+            3,
+            QTableWidgetItem('Alvo do atalho (ID)' if plan_shortcuts else 'Cópia no banco / alvo (ID)'),
+        )
         self.page = 0
         self.selected = {r['source']['id'] for r in plan['items'] if r['state'] not in ('completed', 'blocked') and not r.get('error')}
         self._render()
@@ -184,13 +202,14 @@ class ShortcutMigrationDialog(QDialog):
             if san_i:
                 parts.append(f'{san_i:,} arquivo(s)')
             san_note = f' | Nome ajustado para Windows no destino: {", ".join(parts)}.'
+        mode_note = ' | Modo: com atalhos na origem.' if plan_shortcuts else ' | Modo: SEM atalhos na origem.'
         extra = (
             f' | {errors:,} com falha/revisão (desmarcados — use "Marcar elegíveis" ou marque na tabela para retomar).'
             if errors else ' Revisão e progresso salvos localmente.'
         )
         self.status.setText(f'{len(plan["items"]):,} arquivos; {counts["import"]:,} para incorporar; '
                             f'{counts["duplicate"]:,} duplicatas; {plan["skipped_shortcuts"]:,} atalhos ignorados.'
-                            + san_note + extra)
+                            + mode_note + san_note + extra)
 
     def _render(self):
         rows = self.plan['items'] if self.plan else []
@@ -248,7 +267,7 @@ class ShortcutMigrationDialog(QDialog):
         self._render()
 
     def _buttons(self):
-        for widget in (self.source, self.destination, self.analyze, self.history, self.resume,
+        for widget in (self.source, self.destination, self.create_shortcuts, self.analyze, self.history, self.resume,
                        self.table, self.select_all, self.select_none, self.mark_selected, self.unmark_selected,
                        self.access, self.cleanup_button, self.close_button):
             widget.setEnabled(not self.busy)
@@ -256,9 +275,13 @@ class ShortcutMigrationDialog(QDialog):
         count = len(self.plan['items']) if self.plan else 0
         self.previous.setEnabled(not self.busy and self.page > 0)
         self.next.setEnabled(not self.busy and (self.page + 1) * self.PAGE_SIZE < count)
-        # Alterar o texto exige análise: nunca executar um plano de outro escopo.
-        scope_matches = bool(self.plan and self.source.text() == self.plan['source']['id']
-                             and self.destination.text() == self.plan['destination']['id'])
+        # Alterar origem, destino ou modo de atalhos exige nova análise.
+        scope_matches = bool(
+            self.plan
+            and self.source.text() == self.plan['source']['id']
+            and self.destination.text() == self.plan['destination']['id']
+            and self.create_shortcuts.isChecked() == bool(self.plan.get('create_shortcuts', True))
+        )
         cfg = ConfigManager()
         self.execute.setEnabled(not self.busy and scope_matches and bool(self.selected) and self.access.isChecked()
                                 and not cfg.is_read_only() and not cfg.is_sandbox())
@@ -281,16 +304,32 @@ class ShortcutMigrationDialog(QDialog):
         if not self.source.text().strip() or not self.destination.text().strip():
             QMessageBox.warning(self, 'Pastas necessárias', 'Informe os links/IDs da origem e do destino.')
             return
-        self._start(source=self.source.text(), destination=self.destination.text())
+        self._start(
+            source=self.source.text(),
+            destination=self.destination.text(),
+            create_shortcuts=self.create_shortcuts.isChecked(),
+        )
 
     def _execute(self):
         if not self.execute.isEnabled():
             return
+        create_shortcuts = bool(self.plan.get('create_shortcuts', True))
+        if create_shortcuts:
+            mode_msg = (
+                'Serão criados atalhos na origem e os originais serão movidos. '
+                'Duplicatas irão para Banco_Apagado/APAGAR. As etapas concluídas não são desfeitas '
+                'ao cancelar. Atalhos existentes permanecem intactos.'
+            )
+        else:
+            mode_msg = (
+                'MODO SEM ATALHOS: os originais serão movidos diretamente para o destino no Banco de Imagens '
+                'e duplicatas irão para Banco_Apagado/APAGAR, SEM criar atalhos na pasta de origem '
+                '(a organização antiga na origem não manterá vínculos para esses arquivos). '
+                'As etapas concluídas não são desfeitas ao cancelar. Atalhos já existentes permanecem intactos.'
+            )
         if QMessageBox.question(self, 'Confirmar incorporação',
                                 f'Processar {len(self.selected):,} arquivos selecionados?\n\n'
-                                'Serão criados atalhos na origem e os originais serão movidos. '
-                                'Duplicatas irão para Banco_Apagado/APAGAR. As etapas concluídas não são desfeitas '
-                                'ao cancelar. Atalhos existentes permanecem intactos.\n\n'
+                                f'{mode_msg}\n\n'
                                 'Execute a incorporação desta mesma origem em apenas um computador por vez '
                                 'e evite editar estes arquivos durante a execução.',
                                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
@@ -369,6 +408,8 @@ class ShortcutMigrationDialog(QDialog):
             if result.get('cancelled'):
                 message += '\nCancelado. Use Abrir / retomar revisão para continuar.'
                 self.status.setText('Execução cancelada. Etapas concluídas preservadas no diário.')
+            if result.get('uncertain_moves'):
+                message += '\nAviso: resposta incerta após envio de movimentação; ao retomar, o VoxImago conferirá o estado no Drive antes de mover novamente.'
             if any(r.get('state') == 'error' for r in self.plan['items']):
                 message += '\n\nItens interrompidos ficaram desmarcados para revisão; marque-os ou clique em "Marcar elegíveis" para revalidar/retomar.'
             self.details.setPlainText(message)

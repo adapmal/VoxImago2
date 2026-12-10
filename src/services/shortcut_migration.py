@@ -426,6 +426,14 @@ class UncertainCreateError(ValueError):
         self.object_key = key
 
 
+class UncertainMoveError(RuntimeError):
+    """Movimentação já despachada cujo resultado não pôde ser confirmado."""
+
+    def __init__(self, source_id, message):
+        super().__init__(message)
+        self.source_id = source_id
+
+
 def _is_uncertain_create_error(exc: Exception) -> bool:
     # Após execute(), erros de transporte/decodificação podem ocorrer quando
     # o objeto já existe. Só rejeições HTTP explícitas liberam nova criação;
@@ -436,6 +444,18 @@ def _is_uncertain_create_error(exc: Exception) -> bool:
         except (AttributeError, TypeError, ValueError):
             return True
         return status not in (400, 401, 403, 404)
+    return True
+
+
+def _is_uncertain_move_error(exc: Exception) -> bool:
+    # Após despachar a escrita condicional (If-Match), somente rejeições HTTP
+    # explícitas (400/401/403/404/412) comprovam que o movimento não ocorreu.
+    if isinstance(exc, HttpError):
+        try:
+            status = int(exc.resp.status)
+        except (AttributeError, TypeError, ValueError):
+            return True
+        return status not in (400, 401, 403, 404, 412)
     return True
 
 
@@ -477,16 +497,19 @@ class ShortcutMigration:
         )
         return bool(own_root.get('id') and own_root.get('id') == source['id'])
 
-    def scan(self, source, destination):
+    def scan(self, source, destination, *, create_shortcuts=True):
+        create_shortcuts = bool(create_shortcuts)
         source_id = folder_id(source, 'Origem')
         destination_id = folder_id(destination, 'Destino')
-        source = self.folder(source_id, writable=True)
+        source = self.folder(source_id, writable=create_shortcuts)
         if self._is_own_my_drive_root(source):
             raise ValueError('Escolha uma pasta dentro de Meu Drive, não sua raiz.')
         destination = self.folder(destination_id, self.bank, writable=True)
         self.folder(self.archive_drive, self.archive_drive, writable=True)
         plan = dict(id=uuid.uuid4().hex, source=source, destination=destination,
-                    bank=self.bank, archive_drive=self.archive_drive, folders=[], items=[], skipped_shortcuts=0)
+                    bank=self.bank, archive_drive=self.archive_drive,
+                    create_shortcuts=create_shortcuts,
+                    folders=[], items=[], skipped_shortcuts=0)
         self.progress(-1, 'Lendo hashes de todo o Banco de Imagens (somente metadados)...')
         hashes = defaultdict(list)
         for i, item in enumerate(self.api.listing('trashed = false', self.bank), 1):
@@ -520,7 +543,7 @@ class ShortcutMigration:
                            target_id=item['id'], error='', state='pending')
                 if not fingerprint(item):
                     row['error'] = 'Sem MD5/tamanho verificável; não será movido nem baixado.'
-                elif not directory.get('capabilities', {}).get('canAddChildren'):
+                elif create_shortcuts and not directory.get('capabilities', {}).get('canAddChildren'):
                     row['error'] = 'Sem permissão para criar atalho na pasta de origem.'
                 elif not item.get('capabilities', {}).get('canMoveItemIntoTeamDrive'):
                     row['error'] = 'Sem permissão para mover este arquivo para um Drive compartilhado.'
@@ -732,11 +755,14 @@ class ShortcutMigration:
         return writable_ids, tree_folders, mirror_folders
 
     def verify_source_tree(self, plan, rows=None):
+        create_shortcuts = bool(plan.get('create_shortcuts', True))
         if rows is None:
-            writable_ids = {f['meta']['id'] for f in plan['folders']}
+            writable_ids = {f['meta']['id'] for f in plan['folders']} if create_shortcuts else set()
             tree_folders = plan['folders']
         else:
             writable_ids, tree_folders, _ = self._folders_needed_for_rows(plan, rows)
+            if not create_shortcuts:
+                writable_ids = set()
         for folder in tree_folders:
             self.check_cancelled()
             expected = folder['meta']
@@ -761,7 +787,7 @@ class ShortcutMigration:
         self._destination_names.clear()
         journal_path = MigrationJournal.journal_path_for(self.db_name)
         result = dict(completed=0, imported=0, duplicates=0, errors=[], cancelled=False,
-                      uncertain_creates=[], journal=str(journal_path))
+                      uncertain_creates=[], uncertain_moves=[], journal=str(journal_path))
         with journal_execution_lock(journal_path):
             journal = MigrationJournal(self.db_name)
             try:
@@ -818,6 +844,11 @@ class ShortcutMigration:
                         result['errors'].append(f'{row["source"]["name"]}: {exc}')
                         result['uncertain_creates'].append(exc.object_key)
                         break
+                    except UncertainMoveError as exc:
+                        journal.item(job, row, 'error', str(exc))
+                        result['errors'].append(f'{row["source"]["name"]}: {exc}')
+                        result['uncertain_moves'].append(exc.source_id)
+                        break
                     except Exception as exc:
                         journal.item(job, row, 'error', str(exc))
                         result['errors'].append(f'{row["source"]["name"]}: {exc}')
@@ -829,14 +860,20 @@ class ShortcutMigration:
         return result
 
     def execute_one(self, plan, row, folders, archive, journal, current_hashes=None):
+        create_shortcuts = bool(plan.get('create_shortcuts', True))
         original = row['source']
         source_parent = original['parents'][0]
         dest_parent = archive if row['action'] == 'duplicate' else folders[source_parent]
         dest_drive = self.archive_drive if row['action'] == 'duplicate' else self.bank
         fresh = self.api.get(original['id'])
         moved_already = fresh.get('parents') == [dest_parent] and fresh.get('driveId') == dest_drive
-        shortcut_key = self.key('shortcut', original['id'], source_parent, row['target_id'])
+        shortcut_key = self.key('shortcut', original['id'], source_parent, row['target_id']) if create_shortcuts else None
         if not moved_already:
+            # Releitura ao vivo confirmou que o arquivo ainda está na origem:
+            # qualquer tentativa incerta anterior não moveu o arquivo até aqui.
+            row['move_attempted'] = False
+            row['move_uncertain'] = False
+            row.pop('move_error_phase', None)
             # Ignora incremento isolado de `version` (ex.: visualização no Drive);
             # mudanças reais continuam bloqueadas e a gravação usa If-Match (ETag).
             if not unchanged_file(original, fresh, check_version=False):
@@ -855,38 +892,48 @@ class ShortcutMigration:
         if not moved_already:
             if not fresh.get('capabilities', {}).get('canMoveItemIntoTeamDrive'):
                 raise ValueError('Permissão de movimentação indisponível.')
-            self.folder(source_parent, writable=True)
+            self.folder(source_parent, writable=create_shortcuts)
             self.folder(dest_parent, dest_drive, writable=True)
             names = self.destination_names(dest_parent, dest_drive, refresh=True)
             if not row.get('destination_name'):
                 raise ValueError('Nome final não aprovado; reanalise.')
             elif name_key(row['destination_name']) in names:
                 raise ValueError('Nome planejado foi ocupado desde a tentativa anterior; revisão necessária.')
-        elif (not row.get('destination_name') or fresh.get('name') != row['destination_name']
-              or (row.get('state') == 'pending' and not journal.object(shortcut_key))):
-            raise ValueError('Movimentação externa não registrada. Reanalise este arquivo.')
+        else:
+            unrecorded_external = (
+                (row.get('state') == 'pending' and not journal.object(shortcut_key))
+                if create_shortcuts else (not row.get('move_attempted'))
+            )
+            if not row.get('destination_name') or fresh.get('name') != row['destination_name'] or unrecorded_external:
+                raise ValueError('Movimentação externa não registrada. Reanalise este arquivo.')
         row['destination_parent'] = dest_parent
-        # O atalho já aponta ao alvo definitivo. Não alteramos atalhos preexistentes.
-        shortcut_body = dict(name=original['name'], mimeType=SHORTCUT, parents=[source_parent],
-                             shortcutDetails={'targetId': row['target_id']})
-        journal.item(plan['id'], row, 'preparing')
-        shortcut = self.create_verified(journal, shortcut_key, shortcut_body, None)
-        row['shortcut_id'] = shortcut['id']
-        journal.item(plan['id'], row, 'shortcut_confirmed')
-        self.check_cancelled()
-        if not moved_already:
-            current = self.api.get(original['id'])
-            if not unchanged_file(fresh, current, check_version=False):
-                raise ValueError('Arquivo mudou após a criação do atalho. Movimento bloqueado.')
-            if name_key(row['destination_name']) in self.destination_names(dest_parent, dest_drive, refresh=True):
-                raise ValueError('Nome ocupado após criar o atalho. Movimento bloqueado; revise o diário.')
-            if row['action'] == 'duplicate':
-                again = self.api.get(target['id'])
-                if again.get('driveId') != self.bank or again.get('trashed') or not same_content(current, again):
-                    raise ValueError('O alvo do atalho mudou. Movimento bloqueado.')
-            journal.item(plan['id'], row, 'moving')
-            self.api.update(current, addParents=dest_parent, removeParents=source_parent,
-                            body={'name': row['destination_name']})
+        shortcut = None
+        if create_shortcuts:
+            # O atalho já aponta ao alvo definitivo. Não alteramos atalhos preexistentes.
+            shortcut_body = dict(name=original['name'], mimeType=SHORTCUT, parents=[source_parent],
+                                 shortcutDetails={'targetId': row['target_id']})
+            journal.item(plan['id'], row, 'preparing')
+            shortcut = self.create_verified(journal, shortcut_key, shortcut_body, None)
+            row['shortcut_id'] = shortcut['id']
+            journal.item(plan['id'], row, 'shortcut_confirmed')
+            self.check_cancelled()
+            if not moved_already:
+                current = self.api.get(original['id'])
+                if not unchanged_file(fresh, current, check_version=False):
+                    raise ValueError('Arquivo mudou após a criação do atalho. Movimento bloqueado.')
+                if name_key(row['destination_name']) in self.destination_names(dest_parent, dest_drive, refresh=True):
+                    raise ValueError('Nome ocupado após criar o atalho. Movimento bloqueado; revise o diário.')
+                self._execute_conditional_move(
+                    plan, row, current, target, source_parent, dest_parent, journal,
+                    create_shortcuts=True,
+                )
+        else:
+            self.check_cancelled()
+            if not moved_already:
+                self._execute_conditional_move(
+                    plan, row, fresh, target, source_parent, dest_parent, journal,
+                    create_shortcuts=False,
+                )
         confirmed = self.api.get(original['id'])
         if (confirmed.get('parents') != [dest_parent] or confirmed.get('driveId') != dest_drive
                 or confirmed.get('name') != row['destination_name'] or confirmed.get('trashed')
@@ -894,19 +941,68 @@ class ShortcutMigration:
             raise ValueError('Destino não confirmado; operação preservada para conferência.')
         # Uma requisição de movimento já enviada precisa ser conferida mesmo se
         # Cancelar foi pressionado durante a resposta. Não iniciar outra criação.
-        shortcut_after = self.api.get(shortcut['id'])
-        if (shortcut_after.get('trashed') or shortcut_after.get('mimeType') != SHORTCUT
-                or shortcut_after.get('parents') != [source_parent]
-                or shortcut_after.get('name') != original['name']
-                or shortcut_after.get('shortcutDetails', {}).get('targetId') != row['target_id']):
-            raise ValueError('Atalho mudou após o movimento; confira o diário.')
-        final_target = self.api.get(row['target_id'])
+        if create_shortcuts:
+            shortcut_after = self.api.get(shortcut['id'])
+            if (shortcut_after.get('trashed') or shortcut_after.get('mimeType') != SHORTCUT
+                    or shortcut_after.get('parents') != [source_parent]
+                    or shortcut_after.get('name') != original['name']
+                    or shortcut_after.get('shortcutDetails', {}).get('targetId') != row['target_id']):
+                raise ValueError('Atalho mudou após o movimento; confira o diário.')
+        final_target = confirmed if (not create_shortcuts and row['target_id'] == original['id']) else self.api.get(row['target_id'])
         if final_target.get('driveId') != self.bank or final_target.get('trashed') or not same_content(original, final_target):
-            raise ValueError('Alvo final do atalho não foi confirmado no banco.')
+            raise ValueError('Alvo final não foi confirmado no banco.')
         names = self._destination_names.get((dest_drive, dest_parent))
         if names is not None:
             names.add(confirmed['name'].casefold())
+        row['move_uncertain'] = False
+        row.pop('move_error_phase', None)
         journal.item(plan['id'], row, 'completed')
+
+    def _execute_conditional_move(self, plan, row, move_source, target, source_parent, dest_parent, journal, *, create_shortcuts):
+        # 1. Preparar a escrita condicional (obter ETag via v2 se necessário e montar If-Match)
+        #    ANTES de registrar move_attempted ou mudar o estado do diário para 'moving'.
+        try:
+            request = self.api.prepare_update_request(
+                move_source,
+                addParents=dest_parent,
+                removeParents=source_parent,
+                body={'name': row['destination_name']},
+            )
+            # 2. Reconfirmar a cópia preservada no Banco imediatamente antes do envio
+            #    (em ambos os modos, após todas as consultas preparatórias e o ETag).
+            if row['action'] == 'duplicate':
+                again = self.api.get(target['id'])
+                if again.get('driveId') != self.bank or again.get('trashed') or not same_content(move_source, again):
+                    msg = ('O alvo do atalho mudou. Movimento bloqueado.'
+                           if create_shortcuts else
+                           'Cópia preservada no Banco mudou ou foi removida. Movimento bloqueado.')
+                    raise ValueError(msg)
+            self.check_cancelled()
+        except DedupCancelled:
+            raise
+        except Exception:
+            row['move_attempted'] = False
+            row['move_uncertain'] = False
+            row['move_error_phase'] = 'prepare'
+            raise
+
+        # 3. Somente após concluir toda a preparação, registrar a intenção de envio no diário
+        #    antes de despachar request.execute().
+        row['move_attempted'] = True
+        row['move_uncertain'] = True
+        row['move_error_phase'] = 'uncertain_send'
+        journal.item(plan['id'], row, 'moving')
+        try:
+            request.execute()
+        except Exception as exc:
+            if not _is_uncertain_move_error(exc):
+                row['move_attempted'] = False
+                row['move_uncertain'] = False
+                row['move_error_phase'] = 'rejected'
+                raise
+            raise UncertainMoveError(row['source']['id'], str(exc)) from exc
+        row['move_uncertain'] = False
+        row['move_error_phase'] = 'verify'
 
 
 class ShortcutMigrationWorker(QObject):
@@ -914,10 +1010,11 @@ class ShortcutMigrationWorker(QObject):
     finished = pyqtSignal(dict)
     failed = pyqtSignal(str)
 
-    def __init__(self, service, db_name, *, source=None, destination=None, job=None, selected=()):
+    def __init__(self, service, db_name, *, source=None, destination=None, job=None, selected=(), create_shortcuts=True):
         super().__init__()
         self.service, self.db_name = service, db_name
         self.source, self.destination, self.job, self.selected = source, destination, job, selected
+        self.create_shortcuts = bool(create_shortcuts)
         self.cancelled = False
 
     def cancel(self):
@@ -930,7 +1027,7 @@ class ShortcutMigrationWorker(QObject):
             if self.job:
                 result = engine.execute(self.job, self.selected)
             else:
-                result = engine.scan(self.source, self.destination)
+                result = engine.scan(self.source, self.destination, create_shortcuts=self.create_shortcuts)
             self.finished.emit(result)
         except DedupCancelled:
             self.finished.emit(dict(cancelled=True))

@@ -21,13 +21,14 @@ from src.database.search import SearchEngine
 from src.drive.match import extract_drive_file_id, normalize_aggressive
 from src.drive.link_validation import VALIDATED_LINK_STATUSES
 from src.services.name_safety import name_key
+from src.utils.exif_utils import strip_win_long_path_prefix, win_long_path
 
 TAGS = ('add_tags', 'remove_tags', 'set_description')
 ACTIVE = ('applying', 'local_applied', 'waiting_cloud', 'uncertain')
 
 
 def norm(path):
-    return os.path.normcase(os.path.normpath(path)) if path else ''
+    return os.path.normcase(os.path.normpath(strip_win_long_path_prefix(path))) if path else ''
 
 
 def identity_key(value):
@@ -44,8 +45,9 @@ def rebase(path, old, new):
 
 
 def file_stamp(path):
-    stat = os.stat(path)  # Metadados somente: não abrir/hidratar a mídia.
-    return dict(device=stat.st_dev, inode=stat.st_ino, size=stat.st_size, directory=os.path.isdir(path))
+    lp = win_long_path(path)
+    stat = os.stat(lp)  # Metadados somente: não abrir/hidratar a mídia.
+    return dict(device=stat.st_dev, inode=stat.st_ino, size=stat.st_size, directory=os.path.isdir(lp))
 
 
 def same_file(path, stamp):
@@ -259,7 +261,8 @@ class QueueCloud:
             remote = self.get(fid)
             if remote.get('name', '').casefold() != os.path.basename(item.path).casefold() or remote.get('parents') != [parent]:
                 raise ValueError('Nome/pasta no Drive divergem do arquivo local. Aguarde a sincronização ou revise o vínculo.')
-            if not os.path.isdir(item.path) and int(remote.get('size') or -1) != os.stat(item.path).st_size:
+            lp = win_long_path(item.path)
+            if not os.path.isdir(lp) and int(remote.get('size') or -1) != os.stat(lp).st_size:
                 raise ValueError('Tamanho local/Drive diverge; arquivo não confirmado.')
         if remote.get('trashed') or remote.get('driveId') != self.drive_id:
             raise ValueError('Arquivo fora do Drive autorizado ou na lixeira.')
@@ -425,9 +428,9 @@ class ContextEngine:
         if action == 'create_folder':
             new = item.new_value or item.path
             self.allowed(new)
-            if os.path.exists(new):
+            if os.path.exists(win_long_path(new)):
                 raise ValueError('A pasta já existe. Nenhuma criação será presumida como concluída; revise o item legado.')
-            if not os.path.isdir(os.path.dirname(new)):
+            if not os.path.isdir(win_long_path(os.path.dirname(new))):
                 raise ValueError('Execute primeiro a criação da pasta pai selecionada na fila.')
             self.cloud.folder(os.path.dirname(new))
             if self.cloud.children(self.cloud.folder(os.path.dirname(new)), os.path.basename(new)):
@@ -439,7 +442,7 @@ class ContextEngine:
         if action not in TAGS and not item.path:
             raise ValueError('Esta operação exige origem local; não será executada diretamente pela API.')
         if item.path:
-            if not os.path.exists(old):
+            if not os.path.exists(win_long_path(old)):
                 raise ValueError('Origem local ausente. Não procurar substituto por nome.')
             payload['stamp'] = file_stamp(old)
         remote = self.cloud.bind(item, self.catalog, saved_id)
@@ -457,13 +460,13 @@ class ContextEngine:
         elif action in ('move', 'rename'):
             new = (os.path.join(os.path.dirname(old), item.new_value) if action == 'rename' else item.new_value)
             self.allowed(new)
-            if os.path.isdir(old) and under(new, old):
+            if os.path.isdir(win_long_path(old)) and under(new, old):
                 raise ValueError('Não mover pasta para dentro de si mesma.')
             if os.path.splitdrive(old)[0].lower() != os.path.splitdrive(new)[0].lower():
                 raise ValueError('Movimento entre unidades exige revisão separada; não copiar/baixar automaticamente.')
-            if not os.path.isdir(os.path.dirname(new)):
+            if not os.path.isdir(win_long_path(os.path.dirname(new))):
                 raise ValueError('Pasta de destino ainda não existe. Aprove e execute a criação primeiro.')
-            if norm(old) != norm(new) and os.path.exists(new):
+            if norm(old) != norm(new) and os.path.exists(win_long_path(new)):
                 raise ValueError('Destino ocupado. Resolva a colisão; não será aplicado sufixo sem aprovação.')
             parent_id = self.cloud.folder(os.path.dirname(new))
             self.check_destination(remote, parent_id, os.path.basename(new), action == 'move')
@@ -492,7 +495,7 @@ class ContextEngine:
             if (payload['remote'].get('description') or '') != payload['description']:
                 self.cloud.set_description(payload['remote'], payload['description'])
         elif action == 'create_folder':
-            os.mkdir(new)  # Nunca criar ancestrais sem aprovação.
+            os.mkdir(win_long_path(new))  # Nunca criar ancestrais sem aprovação.
         elif action == 'delete':
             from src.utils.utils import send_to_recycle_bin
             if not send_to_recycle_bin(old):
@@ -502,7 +505,7 @@ class ContextEngine:
             # Windows rename falha se o alvo existe; sem shutil.move, sem abrir
             # o conteúdo e sem converter falha em cópia entre volumes.
             if old != new:
-                os.rename(old, new)
+                os.rename(win_long_path(old), win_long_path(new))
 
     def update_pending(self, item, payload):
         old, new = payload['old_path'], payload['new_path']
@@ -555,7 +558,7 @@ class ContextEngine:
                     raise ValueError('Resultado da escrita de tags incerto. Nenhuma repetição automática; confira o Drive.')
             elif action in ('rename', 'move'):
                 if not same_file(payload['new_path'], payload.get('stamp', {})) or (
-                        norm(payload['old_path']) != norm(payload['new_path']) and os.path.exists(payload['old_path'])):
+                        norm(payload['old_path']) != norm(payload['new_path']) and os.path.exists(win_long_path(payload['old_path']))):
                     raise ValueError('Movimentação interrompida não comprovada pela identidade local; requer revisão.')
             else:
                 raise ValueError('Criação/exclusão interrompida exige conferência manual; não será repetida.')
@@ -641,8 +644,8 @@ class ContextEngine:
                     raise ValueError('Diário de execução ausente: confira na instalação de origem. Não liberar repetição.')
                 # Reconciliação explícita de mkdir/lixeira após queda entre o
                 # efeito e a gravação do resultado: nunca executar outra vez.
-                applied = ((p['action'] == 'create_folder' and os.path.isdir(p['new_path']))
-                           or (p['action'] == 'delete' and not os.path.exists(p['old_path'])))
+                applied = ((p['action'] == 'create_folder' and os.path.isdir(win_long_path(p['new_path'])))
+                           or (p['action'] == 'delete' and not os.path.exists(win_long_path(p['old_path']))))
                 if applied:
                     self.allowed(p['new_path'])
                     confirmed, fid = self.cloud.confirm(p)
@@ -655,7 +658,7 @@ class ContextEngine:
                     continue
                 if p['action'] == 'create_folder':
                     self.allowed(p['new_path'])
-                    if os.path.exists(p['new_path']) or not os.path.isdir(os.path.dirname(p['new_path'])):
+                    if os.path.exists(win_long_path(p['new_path'])) or not os.path.isdir(win_long_path(os.path.dirname(p['new_path']))):
                         raise ValueError('Pasta existe ou unidade/pasta pai indisponível.')
                     parent = self.cloud.folder(os.path.dirname(p['new_path']))
                     if self.cloud.children(parent, os.path.basename(p['new_path'])):
@@ -666,7 +669,7 @@ class ContextEngine:
                         if not same_file(p['old_path'], p.get('stamp', {})):
                             raise ValueError('Origem original não comprovada pela identidade local.')
                     remote = self.cloud.bind(item, self.catalog, p['drive_id'])
-                    if p['action'] in ('rename', 'move') and os.path.exists(p['new_path']):
+                    if p['action'] in ('rename', 'move') and os.path.exists(win_long_path(p['new_path'])):
                         raise ValueError('Destino já existe; reconcilie a operação em vez de repetir.')
                     if p['action'] in TAGS and (remote.get('description') or '') != (p['remote'].get('description') or ''):
                         raise ValueError('Descrição remota mudou; não autorizar nova escrita.')

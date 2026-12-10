@@ -782,6 +782,355 @@ class ContextTests(unittest.TestCase):
         self.assertEqual('2021, Brasil, Páscoa, vela', written['drive-only-1'])
         self.assertEqual([], self.store.load())
 
+    def _create_long_dir(self, top_name, depth=5):
+        import shutil
+        from src.utils.exif_utils import win_long_path
+        top_path = os.path.join(str(self.root), top_name)
+        parts = [top_path] + [f'subpasta_muito_longa_para_testar_max_path_windows_{i:02d}_abcdef' for i in range(depth)]
+        full_dir = os.path.join(*parts)
+        os.makedirs(win_long_path(full_dir), exist_ok=True)
+        # Limpa árvore profunda via prefixo longo ANTES do TemporaryDirectory.cleanup()
+        self.addCleanup(shutil.rmtree, win_long_path(top_path), True)
+        return full_dir
+
+    def _assert_no_long_prefix_persisted(self):
+        with self.catalog.conn:
+            for row in self.catalog.conn.execute('SELECT file_id, path, parentId FROM files').fetchall():
+                for val in (row['file_id'], row['path'], row['parentId']):
+                    self.assertNotIn('\\\\?\\', str(val or ''))
+            for row in self.catalog.conn.execute('SELECT file_id FROM search_index').fetchall():
+                self.assertNotIn('\\\\?\\', str(row['file_id'] or ''))
+        with self.store.connect() as conn:
+            for table, cols in (
+                ('items', ('id', 'payload')),
+                ('context_operations', ('id', 'payload')),
+                ('context_events', ('payload',)),
+                ('context_assets', ('id', 'path')),
+            ):
+                for row in conn.execute(f'SELECT {", ".join(cols)} FROM {table}').fetchall():
+                    for val in row:
+                        self.assertNotIn('\\\\?\\', str(val or ''))
+
+    def test_long_path_set_description_without_opening_media(self):
+        from src.services.hash_deduplicator import FOLDER_MIME
+        from src.utils.exif_utils import win_long_path
+
+        long_dir = self._create_long_dir('LongTagsRoot', depth=5)
+        long_file = os.path.join(long_dir, 'imagem_caminho_muito_longo_para_tags_max_path.jpg')
+        self.assertGreaterEqual(len(long_file), 260)
+        with open(win_long_path(long_file), 'wb') as fh:
+            fh.write(b'test-media')
+
+        self.assertEqual(norm(long_file), norm('\\\\?\\' + long_file))
+
+        with self.catalog.conn:
+            self.catalog.conn.execute(
+                'INSERT INTO files VALUES (?,?,?,?,?,?,?,?,?,?,?)',
+                (norm(long_file), os.path.basename(long_file), norm(long_file), 'local',
+                 'Brasil', norm(long_dir), 'image/jpeg', '', 10, 90, 'cache.jpg'),
+            )
+
+        # Constrói árvore simulada no Drive para exercitar QueueCloud.folder() e QueueCloud.bind() reais
+        rel_parts = os.path.relpath(long_dir, str(self.root)).split(os.sep)
+        children_by_parent = {}
+        parent_id = 'bank'
+        for idx, part in enumerate(rel_parts):
+            fid = f'folder-{idx}'
+            children_by_parent[parent_id] = [dict(id=fid, name=part, mimeType=FOLDER_MIME)]
+            parent_id = fid
+        remote = dict(
+            id='drive-long-tags',
+            name=os.path.basename(long_file),
+            parents=[parent_id],
+            size='10',
+            description='Brasil',
+            driveId='bank',
+        )
+        children_by_parent[parent_id] = [remote]
+
+        cloud = QueueCloud.__new__(QueueCloud)
+        cloud.drive_id = 'bank'
+        cloud.roots = [str(self.root)]
+        cloud.service = Mock()
+        cloud.service.drives.return_value.get.return_value.execute.return_value = dict(id='bank', name='Banco')
+        def fake_list(**kwargs):
+            q = kwargs.get('q', '')
+            found = []
+            for pid, items in children_by_parent.items():
+                if f"'{pid}' in parents" in q:
+                    found = items
+                    break
+            m = Mock()
+            m.execute.return_value = dict(files=found)
+            return m
+        cloud.service.files.return_value.list.side_effect = fake_list
+        cloud.api = Mock()
+        cloud.api.get.side_effect = lambda fid: dict(remote)
+        written = []
+        def fake_set_desc(rem, text):
+            written.append((rem['id'], text))
+            remote['description'] = text
+        cloud.set_description = fake_set_desc
+
+        item = self.item('set_description', 'Brasil, CaminhoLongo', long_file)
+        self.save(item)
+
+        with patch('builtins.open', side_effect=AssertionError('Não deve abrir conteúdo de mídia')):
+            engine = ContextEngine(self.store, self.catalog, cloud, self.cfg)
+            result = engine.run([item.operation_id])
+
+        self.assertEqual(1, result['completed'])
+        self.assertEqual([], result['errors'])
+        self.assertEqual([('drive-long-tags', 'Brasil, CaminhoLongo')], written)
+        self.assertEqual([], self.store.load())
+        cat_row = self.catalog.find(long_file)
+        self.assertIsNotNone(cat_row)
+        self.assertEqual('Brasil, CaminhoLongo', cat_row['description'])
+        self._assert_no_long_prefix_persisted()
+
+    def test_long_path_move_and_release_unapplied_keep_clean_paths(self):
+        from src.utils.exif_utils import win_long_path
+
+        src_dir = self._create_long_dir('LongMoveOrigem', depth=5)
+        dst_dir = self._create_long_dir('LongMoveDestino', depth=5)
+        long_src = os.path.join(src_dir, 'foto_origem_muito_longa_max_path_teste.jpg')
+        long_dst = os.path.join(dst_dir, 'foto_origem_muito_longa_max_path_teste.jpg')
+        self.assertGreaterEqual(len(long_src), 260)
+        self.assertGreaterEqual(len(long_dst), 260)
+
+        with open(win_long_path(long_src), 'wb') as fh:
+            fh.write(b'test-media')
+
+        with self.catalog.conn:
+            self.catalog.conn.execute(
+                'INSERT INTO files VALUES (?,?,?,?,?,?,?,?,?,?,?)',
+                (norm(long_src), os.path.basename(long_src), norm(long_src), 'local',
+                 'Brasil', norm(src_dir), 'image/jpeg', '', 10, 90, 'cache.jpg'),
+            )
+        self.cloud.files['drive-long-move'] = dict(
+            id='drive-long-move',
+            path=long_src,
+            name=os.path.basename(long_src),
+            description='Brasil',
+            size='10',
+        )
+
+        move = self.item('move', long_dst, long_src)
+        self.save(move)
+
+        # 1) Falha local durante os.rename mantém operação em 'applying' sem mover o arquivo
+        with patch('os.rename', side_effect=PermissionError('locked')), \
+             patch('builtins.open', side_effect=AssertionError('Não deve abrir mídia')):
+            res_fail = self.run_items(move)
+        self.assertEqual(0, res_fail['completed'])
+        self.assertEqual('applying', self.store.operation(move.operation_id)['state'])
+        self.assertTrue(os.path.exists(win_long_path(long_src)))
+        self.assertFalse(os.path.exists(win_long_path(long_dst)))
+
+        # 2) Retomada explícita via release_unapplied valida file_stamp e destino em caminhos >= 260 chars
+        with patch('builtins.open', side_effect=AssertionError('Não deve abrir mídia')):
+            engine = ContextEngine(self.store, self.catalog, self.cloud, self.cfg)
+            rel = engine.release_unapplied([move.operation_id])
+        self.assertEqual(1, rel['released'])
+        self.assertEqual([], rel['errors'])
+        self.assertTrue(os.path.exists(win_long_path(long_src)))
+        self._assert_no_long_prefix_persisted()
+
+        # 3) Nova execução move o arquivo no disco via win_long_path sem prefixar banco/fila
+        rename_calls = []
+        real_rename = os.rename
+        def spy_rename(src, dst):
+            rename_calls.append((src, dst))
+            return real_rename(src, dst)
+        with patch('os.rename', side_effect=spy_rename), \
+             patch('builtins.open', side_effect=AssertionError('Não deve abrir mídia')):
+            res_move = self.run_items(move)
+        self.assertEqual(1, res_move['applied'])
+        self.assertEqual(1, res_move['waiting'])
+        self.assertEqual([(win_long_path(long_src), win_long_path(long_dst))], rename_calls)
+        if os.name == 'nt':
+            self.assertTrue(rename_calls[0][0].startswith('\\\\?\\'))
+            self.assertTrue(rename_calls[0][1].startswith('\\\\?\\'))
+        self.assertFalse(os.path.exists(win_long_path(long_src)))
+        self.assertTrue(os.path.exists(win_long_path(long_dst)))
+        queued = self.rows()[move.operation_id]
+        self.assertEqual(long_dst, queued['path'])
+        self.assertNotIn('\\\\?\\', queued['path'])
+        self.assertNotIn('\\\\?\\', queued['file_id'])
+        self._assert_no_long_prefix_persisted()
+
+        # 4) Confirmação remota conclui a operação e preserva catálogo limpo e metadados de miniatura
+        self.cloud.files['drive-long-move']['path'] = long_dst
+        res_done = self.run_items(check=True)
+        self.assertEqual(1, res_done['completed'])
+        self.assertEqual([], res_done['errors'])
+        self.assertEqual([], self.store.load())
+
+        cat_row = self.catalog.find(long_dst)
+        self.assertIsNotNone(cat_row)
+        self.assertEqual(norm(long_dst), cat_row['path'])
+        self.assertEqual(90, cat_row['thumbnailRotation'])
+        self.assertEqual('cache.jpg', cat_row['thumbnailPath'])
+        self.assertIsNone(self.catalog.find(long_src))
+        self._assert_no_long_prefix_persisted()
+
+    def test_send_to_recycle_bin_long_path_uses_extended_exists_short_path_and_never_unlinks(self):
+        import ctypes
+        import shutil
+        from src.utils.exif_utils import win_long_path
+        from src.utils.utils import send_to_recycle_bin, _win_short_path
+
+        long_dir = self._create_long_dir('LongRecycleRoot', depth=5)
+        long_file = os.path.join(long_dir, 'foto_para_lixeira_caminho_muito_longo_max_path.jpg')
+        self.assertGreaterEqual(len(long_file), 260)
+        with open(win_long_path(long_file), 'wb') as fh:
+            fh.write(b'test-media')
+
+        # 1) Simula Windows sem LongPathsEnabled: os.path.exists falha em >= 260 sem prefixo \\?\
+        real_exists = os.path.exists
+        real_remove = os.remove
+        seen_exists = []
+
+        def strict_max_path_exists(p):
+            seen_exists.append(p)
+            if os.name == 'nt' and isinstance(p, str) and not p.startswith('\\\\?\\') and len(p) >= 260:
+                return False
+            return real_exists(p)
+
+        captured = {}
+        real_windll = ctypes.WinDLL
+
+        def fake_windll(name, *args, **kwargs):
+            if str(name).lower() == 'shell32':
+                class FakeShell32:
+                    class _ShOp:
+                        argtypes = None
+                        restype = None
+
+                        def __call__(self_op, op_ptr):
+                            op = op_ptr._obj
+                            captured['wFunc'] = op.wFunc
+                            captured['fFlags'] = op.fFlags
+                            captured['pFrom'] = op.pFrom
+                            # Simula o Windows movendo para a Lixeira (remove do caminho original)
+                            real_remove(win_long_path(long_file))
+                            return 0
+
+                    SHFileOperationW = _ShOp()
+                return FakeShell32()
+            return real_windll(name, *args, **kwargs)
+
+        if os.name == 'nt':
+            short_resolved = _win_short_path(long_file)
+            self.assertTrue(short_resolved and len(short_resolved) < 260)
+
+        with patch('os.path.exists', side_effect=strict_max_path_exists), \
+             patch('ctypes.WinDLL', side_effect=fake_windll), \
+             patch('os.remove', side_effect=AssertionError('Nunca usar os.remove na Lixeira')), \
+             patch('os.unlink', side_effect=AssertionError('Nunca usar os.unlink na Lixeira')), \
+             patch('shutil.rmtree', side_effect=AssertionError('Nunca usar shutil.rmtree na Lixeira')):
+            ok = send_to_recycle_bin(long_file)
+
+        self.assertTrue(ok)
+        self.assertFalse(real_exists(win_long_path(long_file)))
+        if os.name == 'nt':
+            self.assertTrue(any(str(p).startswith('\\\\?\\') for p in seen_exists))
+            self.assertEqual(0x0003, captured['wFunc'])  # FO_DELETE
+            self.assertTrue(captured['fFlags'] & 0x0040)  # FOF_ALLOWUNDO
+            self.assertNotIn('\\\\?\\', captured['pFrom'])
+            self.assertLess(len(captured['pFrom']), 260)
+
+        # 2) Sem caminho curto 8.3 e com send2trash legado: falha com segurança sem apagar definitivamente
+        long_file2 = os.path.join(long_dir, 'foto_sem_nome_curto_nao_apagar_definitivo.jpg')
+        with open(win_long_path(long_file2), 'wb') as fh:
+            fh.write(b'preserve-me')
+        fake_legacy = Mock()
+        fake_legacy.__module__ = 'send2trash.win.legacy'
+        with patch('src.utils.utils._win_short_path', return_value=None), \
+             patch('send2trash.send2trash', fake_legacy), \
+             patch('os.remove', side_effect=AssertionError('Nunca apagar definitivamente')), \
+             patch('os.unlink', side_effect=AssertionError('Nunca apagar definitivamente')):
+            ok2 = send_to_recycle_bin(long_file2)
+        if os.name == 'nt':
+            self.assertFalse(ok2)
+            fake_legacy.assert_not_called()
+            self.assertTrue(real_exists(win_long_path(long_file2)))
+
+        # 3) Caminho UNC nunca usa SHFileOperationW (evita exclusão definitiva silenciosa)
+        if os.name == 'nt':
+            with patch('os.path.exists', return_value=True), \
+                 patch('ctypes.WinDLL', side_effect=AssertionError('Não chamar SHFileOperationW em UNC')):
+                self.assertFalse(send_to_recycle_bin(r'\\servidor\compartilhamento\foto.jpg'))
+
+    def test_long_path_delete_action_uses_recycle_bin_and_blocks_if_recycle_fails(self):
+        from src.utils.exif_utils import win_long_path
+
+        long_dir = self._create_long_dir('LongDeleteRoot', depth=5)
+        long_file = os.path.join(long_dir, 'foto_exclusao_fila_caminho_muito_longo_max_path.jpg')
+        self.assertGreaterEqual(len(long_file), 260)
+        with open(win_long_path(long_file), 'wb') as fh:
+            fh.write(b'test-media')
+
+        with self.catalog.conn:
+            self.catalog.conn.execute(
+                'INSERT INTO files VALUES (?,?,?,?,?,?,?,?,?,?,?)',
+                (norm(long_file), os.path.basename(long_file), norm(long_file), 'local',
+                 'Brasil', norm(long_dir), 'image/jpeg', '', 10, 0, ''),
+            )
+        self.cloud.files['drive-long-del'] = dict(
+            id='drive-long-del',
+            path=long_file,
+            name=os.path.basename(long_file),
+            description='Brasil',
+            size='10',
+        )
+
+        delete_item = self.item('delete', '', long_file)
+        self.save(delete_item)
+
+        # 1) Se send_to_recycle_bin falhar, bloqueia sem exclusão definitiva e preserva o arquivo
+        with patch('src.utils.utils.send_to_recycle_bin', return_value=False) as mock_fail, \
+             patch('builtins.open', side_effect=AssertionError('Não deve abrir mídia')):
+            res_fail = self.run_items(delete_item)
+        self.assertEqual(0, res_fail['completed'])
+        self.assertTrue(res_fail['errors'])
+        self.assertIn('lixeira', res_fail['errors'][0].lower())
+        mock_fail.assert_called_once_with(long_file)
+        self.assertNotIn('\\\\?\\', mock_fail.call_args[0][0])
+        self.assertTrue(os.path.exists(win_long_path(long_file)))
+        self.assertEqual('applying', self.store.operation(delete_item.operation_id)['state'])
+
+        # 2) release_unapplied reconhece que o arquivo ainda existe via win_long_path e libera nova tentativa
+        engine = ContextEngine(self.store, self.catalog, self.cloud, self.cfg)
+        rel = engine.release_unapplied([delete_item.operation_id])
+        self.assertEqual(1, rel['released'])
+        self.assertEqual([], rel['errors'])
+
+        # 3) Quando a Lixeira funciona, conclui sem prefixo \\?\ no catálogo nem na fila
+        recycle_calls = []
+        recycled_dest = os.path.join(self.temp.name, 'recycled_probe.jpg')
+
+        def fake_recycle(p):
+            recycle_calls.append(p)
+            os.rename(win_long_path(p), recycled_dest)
+            return True
+
+        with patch('src.utils.utils.send_to_recycle_bin', side_effect=fake_recycle), \
+             patch('builtins.open', side_effect=AssertionError('Não deve abrir mídia')):
+            res_apply = self.run_items(delete_item)
+        self.assertEqual(1, res_apply['applied'])
+        self.assertEqual([long_file], recycle_calls)
+        self.assertFalse(os.path.exists(win_long_path(long_file)))
+        self.assertTrue(os.path.exists(recycled_dest))
+        self.assertIsNone(self.catalog.find(long_file))
+
+        self.cloud.files['drive-long-del']['trashed'] = True
+        res_done = self.run_items(check=True)
+        self.assertEqual(1, res_done['completed'])
+        self.assertEqual([], res_done['errors'])
+        self.assertEqual([], self.store.load())
+        self._assert_no_long_prefix_persisted()
+
 
 if __name__ == '__main__':
     unittest.main()
