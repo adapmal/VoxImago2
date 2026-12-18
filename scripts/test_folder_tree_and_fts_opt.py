@@ -640,6 +640,60 @@ class MainWindowCloseEventTests(unittest.TestCase):
         finally:
             StagingQueue._instance = prev_singleton
 
+    def test_11_background_timers_skip_silently_when_folder_sync_running(self):
+        from types import SimpleNamespace
+
+        with patch.object(FolderFileSystemModel, '_load_parents_from_db', return_value=None):
+            win = self._make_harness_window(root_dir=None)
+            win.drive_sync_running = False
+            win.inc_sync_thread = None
+            win.local_scan_thread = None
+            win.reconcile_thread = None
+            win.exif_cache_thread = None
+            win.catalog_backup_worker = None
+            win._queue_confirmation_worker = None
+            win.service = object()
+            win.config_mgr = SimpleNamespace(is_read_only=lambda: False)
+            win.indexer = SimpleNamespace(db_name=str(self.tmp_dir / 'idx.db'))
+            fake_queue = SimpleNamespace(
+                busy=False,
+                load_error=None,
+                _autosave_worker=None,
+                items=[SimpleNamespace(operation_id='op-uncertain-1', execution_state='applying')],
+                store=SimpleNamespace(path='q.db', legacy_path='q.json'),
+            )
+            win.main_bar = SimpleNamespace(staging_queue=fake_queue)
+
+            # Simula conferência de pasta em segundo plano ativa
+            active_folder_sync = SimpleNamespace(isRunning=lambda: True)
+            win._folder_sync_active_thread = active_folder_sync
+            win._folder_sync_threads = [active_folder_sync]
+
+            try:
+                with patch('src.ui.ui.QMessageBox.warning') as warn_mock, \
+                     patch('src.services.snapshot_management.local_backup',
+                           side_effect=AssertionError('backup não deve rodar com folder_sync ativo')):
+                    # 1) Timer de confirmação da fila (60s): pula silenciosamente sem popup!
+                    win._check_queue_confirmations()
+                    # 2) Timer de backup automático: pula silenciosamente sem popup!
+                    win._backup_local_catalog()
+                    warn_mock.assert_not_called()
+                    self.assertFalse(win.maintenance_running)
+                    self.assertIsNone(win._queue_confirmation_worker)
+                    self.assertIsNone(win.catalog_backup_worker)
+
+                    # 3) Chamada explícita de manutenção (silent=False): continua exibindo aviso!
+                    self.assertFalse(win.begin_maintenance_operation())
+                    warn_mock.assert_called_once()
+                    self.assertFalse(win.maintenance_running)
+            finally:
+                win._folder_sync_active_thread = None
+                win._folder_sync_threads = []
+                win.thumbnail_service.shutdown(timeout=2.0)
+                win.folder_tree.stop_background_scan(timeout=2.0)
+                win.deleteLater()
+                self.app.processEvents()
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

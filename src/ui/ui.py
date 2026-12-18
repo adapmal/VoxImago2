@@ -1335,13 +1335,11 @@ class DriveFileGalleryApp(QMainWindow):
                 or self.queue_execution_running or self.drive_sync_running or self.maintenance_running
                 or not self.service or self.config_mgr.is_read_only()):
             return
-        if any(t and t.isRunning() for t in (self.inc_sync_thread, self.local_scan_thread, queue._autosave_worker)):
-            return
         from src.services.contextual_queue import ACTIVE, ContextQueueWorker
         pending = [i.operation_id for i in queue.items if i.execution_state in ACTIVE]
         if not pending:
             return
-        if not self.begin_maintenance_operation():
+        if not self.begin_maintenance_operation(silent=True):
             return
         self._queue_confirmation_result = {}
         offset = getattr(self, '_queue_confirmation_offset', 0) % len(pending)
@@ -1376,14 +1374,15 @@ class DriveFileGalleryApp(QMainWindow):
         self.queue_execution_running = False
         self._run_deferred_incremental_sync()
 
-    def begin_maintenance_operation(self):
+    def begin_maintenance_operation(self, silent: bool = False):
         if getattr(self, '_closing', False):
             return False
         if self.queue_execution_running or self.drive_sync_running or self.maintenance_running:
-            QMessageBox.warning(
-                self, 'Operacao em andamento',
-                'Aguarde a fila ou a sincronizacao terminar.',
-            )
+            if not silent:
+                QMessageBox.warning(
+                    self, 'Operacao em andamento',
+                    'Aguarde a fila ou a sincronizacao terminar.',
+                )
             return False
         queue = getattr(getattr(self, 'main_bar', None), 'staging_queue', None)
         workers = [
@@ -1402,10 +1401,11 @@ class DriveFileGalleryApp(QMainWindow):
             except RuntimeError:  # objeto Qt ja encerrado/liberado
                 running = False
             if running:
-                QMessageBox.warning(
-                    self, 'Operacao em andamento',
-                    'Aguarde a gravacao, sincronizacao ou varredura terminar antes do reparo.',
-                )
+                if not silent:
+                    QMessageBox.warning(
+                        self, 'Operacao em andamento',
+                        'Aguarde a gravacao, sincronizacao ou varredura terminar antes do reparo.',
+                    )
                 return False
         self.maintenance_running = True
         if hasattr(self, 'main_bar'):
@@ -1638,10 +1638,7 @@ class DriveFileGalleryApp(QMainWindow):
         if (self.catalog_backup_worker is not None or self.maintenance_running
                 or self.queue_execution_running or self.drive_sync_running):
             return
-        if any(worker and worker.isRunning() for worker in
-               (self.inc_sync_thread, self.local_scan_thread)):
-            return
-        if not self.begin_maintenance_operation():
+        if not self.begin_maintenance_operation(silent=True):
             return
         from src.ui.snapshot_dialog import SnapshotWorker
         from src.services.snapshot_management import local_backup

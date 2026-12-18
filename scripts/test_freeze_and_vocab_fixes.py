@@ -523,6 +523,136 @@ class FreezeAndPendingTests(unittest.TestCase):
         self.assertFalse(fake_win._closing)
         self.assertIsNone(fake_win._folder_sync_pending_request)
 
+    def test_sync_single_folder_uses_single_bulk_fts_delete_and_preserves_consistency(self):
+        """Regressão: pasta grande deve fazer no máximo 1 DELETE em lote no FTS5, nunca N varreduras."""
+        # Popula alguns registros prévios e uma migração de caixa para cobrir todos os caminhos
+        migrated_p = self.folder_a / 'Migrada.jpg'
+        migrated_p.write_bytes(b'migrated-bytes')
+        old_upper_id = str(migrated_p)  # caixa mista proposital
+        parent_lower = to_canonical_id(str(self.folder_a))
+        with self.indexer.conn:
+            self.indexer.cursor.execute(
+                """INSERT INTO files
+                   (file_id, name, path, mimeType, source, description, parentId, size, modifiedTime, thumbnailRotation)
+                   VALUES (?, ?, ?, 'image/jpeg', 'local', 'TagMigrada', ?, 14, 1700000000, 180)""",
+                (old_upper_id, 'Migrada.jpg', old_upper_id, parent_lower),
+            )
+            self.indexer.cursor.execute(
+                """INSERT INTO search_index
+                   (name, description, normalized_name, normalized_description, file_id, source)
+                   VALUES ('Migrada.jpg', 'TagMigrada', 'migrada jpg', 'tagmigrada', ?, 'local')""",
+                (old_upper_id,),
+            )
+
+        # Cria 90 arquivos novos na pasta
+        for i in range(90):
+            (self.folder_a / f'foto_{i:03d}.jpg').write_bytes(b'imgdata')
+
+        fts_deletes = []
+        real_connect = sqlite3.connect
+
+        def tracing_connect(*args, **kwargs):
+            conn = real_connect(*args, **kwargs)
+            conn.set_trace_callback(
+                lambda sql: fts_deletes.append(sql) if 'DELETE FROM search_index' in sql else None
+            )
+            return conn
+
+        with patch('src.ui.list_update.sqlite3.connect', side_effect=tracing_connect):
+            res = lu_mod.sync_single_folder_snapshot(self.db_path, str(self.folder_a))
+
+        self.assertFalse(res['cancelled'])
+        self.assertEqual(res['added'], 90)
+        self.assertEqual(res['saved'], 91)
+        # Apenas 1 DELETE em lote na tabela FTS5 (via tabela temporária), não 91+!
+        self.assertEqual(len(fts_deletes), 1, f'Esperado 1 DELETE em lote no FTS5, obteve {len(fts_deletes)}')
+        self.assertIn('_sync_fts_del', fts_deletes[0])
+
+        # Consistência total entre files e search_index + preservação dos metadados da migração
+        ok, msg = self.indexer.search_index_is_consistent()
+        self.assertTrue(ok, msg)
+        row = self.indexer.cursor.execute(
+            "SELECT description, thumbnailRotation FROM files WHERE file_id = ?",
+            (to_canonical_id(str(migrated_p)),),
+        ).fetchone()
+        self.assertEqual(row, ('TagMigrada', 180))
+        self.assertIsNone(
+            self.indexer.cursor.execute("SELECT 1 FROM files WHERE file_id = ?", (old_upper_id,)).fetchone()
+        )
+
+    def test_sync_single_folder_mid_tx_cancel_aborts_early_and_rolls_back_cleanly(self):
+        """Regressão: cancelamento no meio do loop de gravação e após TEMP TABLE desfaz tudo atomicamente."""
+        # 1) Cancelamento dentro do loop disk_upserts (após 32 itens de 80) -> aborta cedo e dá ROLLBACK
+        for i in range(80):
+            (self.folder_b / f'item_{i:03d}.jpg').write_bytes(b'payload')
+
+        cancel_ev = threading.Event()
+        calls = {'norm': 0}
+        from src.database.search import SearchEngine as _SE
+        orig_norm = _SE.normalize_text
+
+        def counting_norm(self_se, text):
+            calls['norm'] += 1
+            if calls['norm'] == 20:
+                cancel_ev.set()
+            return orig_norm(self_se, text)
+
+        with patch.object(_SE, 'normalize_text', counting_norm):
+            res = lu_mod.sync_single_folder_snapshot(
+                self.db_path, str(self.folder_b), cancel_check=cancel_ev.is_set
+            )
+
+        self.assertTrue(res['cancelled'])
+        # Aborta no próximo checkpoint (idx=32: 2 normalize_text/item -> 64 chamadas, contra 160 sem cancelamento)
+        self.assertLessEqual(calls['norm'], 64)
+        cnt_files = self.indexer.cursor.execute(
+            "SELECT COUNT(*) FROM files WHERE parentId = ?",
+            (to_canonical_id(str(self.folder_b)),),
+        ).fetchone()[0]
+        self.assertEqual(cnt_files, 0)
+        ok, msg = self.indexer.search_index_is_consistent()
+        self.assertTrue(ok, msg)
+
+        # 2) Cancelamento logo após o DELETE FTS5 (já com CREATE TEMP TABLE executado) -> ROLLBACK integral!
+        keep_p = self.folder_c / 'existente.jpg'
+        keep_p.write_bytes(b'123456')
+        keep_fid = self._insert_local(keep_p, desc='Preservada')
+        extra_p = self.folder_c / 'nova_rollback.jpg'
+        extra_p.write_bytes(b'abcdef')
+
+        cancel_after_temp = threading.Event()
+        real_connect = sqlite3.connect
+
+        def cancel_on_fts_delete(*args, **kwargs):
+            conn = real_connect(*args, **kwargs)
+            def _trace(sql):
+                if 'DELETE FROM search_index' in sql:
+                    cancel_after_temp.set()
+            conn.set_trace_callback(_trace)
+            return conn
+
+        with patch('src.ui.list_update.sqlite3.connect', side_effect=cancel_on_fts_delete):
+            res2 = lu_mod.sync_single_folder_snapshot(
+                self.db_path, str(self.folder_c), cancel_check=cancel_after_temp.is_set
+            )
+
+        self.assertTrue(cancel_after_temp.is_set())
+        self.assertTrue(res2['cancelled'])
+        # Nova linha não pode ter sido gravada e registro antigo + FTS devem estar intactos
+        self.assertIsNone(
+            self.indexer.cursor.execute(
+                "SELECT 1 FROM files WHERE file_id = ?", (to_canonical_id(str(extra_p)),)
+            ).fetchone()
+        )
+        self.assertEqual(
+            self.indexer.cursor.execute(
+                "SELECT description FROM files WHERE file_id = ?", (keep_fid,)
+            ).fetchone(),
+            ('Preservada',),
+        )
+        ok2, msg2 = self.indexer.search_index_is_consistent()
+        self.assertTrue(ok2, msg2)
+
 
 class VocabSeparationTests(unittest.TestCase):
     def setUp(self):

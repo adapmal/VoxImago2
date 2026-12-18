@@ -163,7 +163,10 @@ def sync_single_folder_snapshot(db_path: str, folder_path: str, cancel_check=Non
         cleared_pending = []
         actual_names = set()
 
-        for name, is_dir, modified, created, size in valid_entries:
+        for idx_v, (name, is_dir, modified, created, size) in enumerate(valid_entries):
+            if (idx_v & 31) == 0 and _is_cancelled():
+                summary['cancelled'] = True
+                return summary
             entry_path = os.path.normcase(os.path.normpath(os.path.join(norm_folder, name)))
             actual_names.add(name.lower())
             db_row = db_by_name.get(name.lower())
@@ -280,7 +283,14 @@ def sync_single_folder_snapshot(db_path: str, folder_path: str, cancel_check=Non
             return summary
 
         # Aplicar atualizações/inserções preservando metadados vivos dentro da transação
-        for item in disk_upserts:
+        fts_delete_ids = set()
+        fts_inserts_by_id = {}
+        for idx_u, item in enumerate(disk_upserts):
+            if (idx_u & 31) == 0 and _is_cancelled():
+                cursor.execute("ROLLBACK")
+                in_tx = False
+                summary['cancelled'] = True
+                return summary
             fid = item['file_id']
             old_casing_id = item['old_casing_id']
             name_norm = norm_engine.normalize_text(item['name'])
@@ -326,18 +336,13 @@ def sync_single_folder_snapshot(db_path: str, folder_path: str, cancel_check=Non
                         ),
                     )
                 if has_search_index and live_name != item['name']:
-                    cursor.execute("DELETE FROM search_index WHERE file_id = ?", (fid,))
-                    cursor.execute(
-                        """INSERT INTO search_index
-                           (name, description, normalized_name, normalized_description, file_id, source)
-                           VALUES (?, ?, ?, ?, ?, 'local')""",
-                        (
-                            item['name'],
-                            live_desc,
-                            name_norm,
-                            norm_engine.normalize_text(live_desc),
-                            fid,
-                        ),
+                    fts_delete_ids.add(fid)
+                    fts_inserts_by_id[fid] = (
+                        item['name'],
+                        live_desc,
+                        name_norm,
+                        norm_engine.normalize_text(live_desc),
+                        fid,
                     )
             else:
                 # Migração de caixa antiga (old_casing_id -> fid): re-lê metadados vivos dentro do lock
@@ -408,26 +413,27 @@ def sync_single_folder_snapshot(db_path: str, folder_path: str, cancel_check=Non
                     insert_vals,
                 )
                 if has_search_index:
-                    cursor.execute("DELETE FROM search_index WHERE file_id = ?", (fid,))
-                    cursor.execute(
-                        """INSERT INTO search_index
-                           (name, description, normalized_name, normalized_description, file_id, source)
-                           VALUES (?, ?, ?, ?, ?, 'local')""",
-                        (
-                            item['name'],
-                            desc,
-                            name_norm,
-                            norm_engine.normalize_text(desc),
-                            fid,
-                        ),
+                    fts_delete_ids.add(fid)
+                    fts_inserts_by_id[fid] = (
+                        item['name'],
+                        desc,
+                        name_norm,
+                        norm_engine.normalize_text(desc),
+                        fid,
                     )
 
             cursor.execute("DELETE FROM local_missing_pending WHERE file_id = ?", (fid,))
 
-        for old_fid, new_fid in obsolete_casing_ids:
+        for idx_c, (old_fid, new_fid) in enumerate(obsolete_casing_ids):
+            if (idx_c & 31) == 0 and _is_cancelled():
+                cursor.execute("ROLLBACK")
+                in_tx = False
+                summary['cancelled'] = True
+                return summary
             cursor.execute("DELETE FROM files WHERE file_id = ?", (old_fid,))
             if has_search_index:
-                cursor.execute("DELETE FROM search_index WHERE file_id = ?", (old_fid,))
+                fts_delete_ids.add(old_fid)
+                fts_inserts_by_id.pop(old_fid, None)
             cursor.execute("DELETE FROM local_missing_pending WHERE file_id = ?", (old_fid,))
             try:
                 cursor.execute(
@@ -436,6 +442,45 @@ def sync_single_folder_snapshot(db_path: str, folder_path: str, cancel_check=Non
                 )
             except Exception:
                 pass
+
+        if has_search_index and (fts_delete_ids or fts_inserts_by_id):
+            if _is_cancelled():
+                cursor.execute("ROLLBACK")
+                in_tx = False
+                summary['cancelled'] = True
+                return summary
+            if fts_delete_ids:
+                # FTS5 não indexa file_id: DELETE em lote via tabela temporária faz 1 única varredura
+                # da tabela virtual em vez de N*M varreduras que bloqueiam o SQLite em pastas grandes.
+                cursor.execute(
+                    "CREATE TEMP TABLE IF NOT EXISTS _sync_fts_del(file_id TEXT PRIMARY KEY)"
+                )
+                cursor.execute("DELETE FROM _sync_fts_del")
+                cursor.executemany(
+                    "INSERT OR IGNORE INTO _sync_fts_del(file_id) VALUES (?)",
+                    [(del_fid,) for del_fid in fts_delete_ids],
+                )
+                if _is_cancelled():
+                    cursor.execute("ROLLBACK")
+                    in_tx = False
+                    summary['cancelled'] = True
+                    return summary
+                cursor.execute(
+                    "DELETE FROM search_index WHERE file_id IN (SELECT file_id FROM _sync_fts_del)"
+                )
+                cursor.execute("DELETE FROM _sync_fts_del")
+            if fts_inserts_by_id:
+                if _is_cancelled():
+                    cursor.execute("ROLLBACK")
+                    in_tx = False
+                    summary['cancelled'] = True
+                    return summary
+                cursor.executemany(
+                    """INSERT INTO search_index
+                       (name, description, normalized_name, normalized_description, file_id, source)
+                       VALUES (?, ?, ?, ?, ?, 'local')""",
+                    list(fts_inserts_by_id.values()),
+                )
 
         if cleared_pending:
             cursor.executemany(
@@ -490,7 +535,7 @@ def sync_single_folder_snapshot(db_path: str, folder_path: str, cancel_check=Non
                 conn.execute("ROLLBACK")
             except Exception:
                 pass
-        logging.debug("Erro em sync_single_folder_snapshot(%s): %s", folder_path, exc)
+        logging.warning("Erro em sync_single_folder_snapshot(%s): %s", folder_path, exc)
         return summary
     finally:
         conn.close()

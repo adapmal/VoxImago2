@@ -450,7 +450,7 @@ class ContextEngine:
         if action in TAGS:
             live = remote.get('description') or ''
             if action == 'set_description':
-                if live != (item.old_value or '') and live != item.new_value:
+                if live.rstrip(' ') != (item.old_value or '').rstrip(' ') and live != item.new_value:
                     raise ValueError('Descrição mudou na nuvem. Revise a substituição antes de sobrescrever.')
                 text = item.new_value
             else:

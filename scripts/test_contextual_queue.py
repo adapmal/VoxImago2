@@ -216,6 +216,38 @@ class ContextTests(unittest.TestCase):
         self.assertEqual([], self.cloud.writes)
         self.assertEqual('blocked', self.store.operation(replace.operation_id)['state'])
 
+    def test_replace_description_tolerates_trailing_spaces_only(self):
+        # Espaços finais no Drive ('Brasil ' ou 'Brasil  ') equivalem a old_value='Brasil'
+        for live_desc, old_desc, new_desc in (
+            ('Brasil ', 'Brasil', 'Brasil, Pará'),
+            ('Brasil  ', 'Brasil', 'Brasil, Pará'),
+            ('Brasil', 'Brasil ', 'Brasil, Pará'),
+            ('Brasil ', 'Brasil', 'Brasil'),
+        ):
+            with self.subTest(live=live_desc, old=old_desc, new=new_desc):
+                self.cloud.writes.clear()
+                self.cloud.files['drive-photo']['description'] = live_desc
+                replace = StagingItem(
+                    norm(self.photo), os.path.basename(self.photo), self.photo,
+                    'set_description', old_desc, new_desc,
+                )
+                self.save(replace)
+                res = self.run_items(replace)
+                self.assertEqual(1, res['completed'])
+                self.assertEqual([('drive-photo', new_desc)], self.cloud.writes)
+                self.assertEqual(new_desc, self.cloud.files['drive-photo']['description'])
+
+        # Espaço inicial, tabulação e quebra de linha CONTINUAM bloqueados!
+        for live_blocked in (' Brasil', 'Brasil\t', 'Brasil\n'):
+            with self.subTest(blocked_live=live_blocked):
+                self.cloud.writes.clear()
+                self.cloud.files['drive-photo']['description'] = live_blocked
+                replace = self.item('set_description', 'Brasil, Pará')
+                self.save(replace)
+                self.run_items(replace)
+                self.assertEqual([], self.cloud.writes)
+                self.assertEqual('blocked', self.store.operation(replace.operation_id)['state'])
+
     def test_tag_timeout_readback_never_resends(self):
         add = self.item('add_tags', 'Nova')
         self.save(add)
