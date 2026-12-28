@@ -270,6 +270,167 @@ class ContextTests(unittest.TestCase):
         self.assertEqual('waiting_cloud', self.store.operation(mkdir.operation_id)['state'])
         self.run_items(move)
         self.assertTrue(os.path.exists(self.photo))
+        self.assertEqual('blocked', self.store.operation(move.operation_id)['state'])
+
+    def test_joint_approval_waits_for_confirmed_folder_across_restart(self):
+        target = str(self.root / 'Pendente')
+        mkdir = self.item('create_folder', target, target)
+        dest = os.path.join(target, 'foto.jpg')
+        move = self.item('move', dest)
+        unrelated = self.item('add_tags', 'Nunca aprovada')
+        self.save(move, unrelated, mkdir)
+        self.run_items(move, mkdir)
+        self.assertEqual('waiting_folder', self.rows()[move.operation_id]['execution_state'])
+        self.run_items(check=True)
+        self.assertTrue(os.path.exists(self.photo))
+        self.cloud.files['folder'] = dict(id=norm(target), path=target, name='Pendente')
+        self.run_items(check=True)
+        self.assertTrue(os.path.isfile(dest))
+        self.assertEqual('waiting_cloud', self.rows()[move.operation_id]['execution_state'])
+        self.cloud.files['drive-photo']['path'] = dest
+        with patch('os.rename', side_effect=AssertionError('Não repetir movimento aplicado')):
+            self.run_items(check=True)
+        self.assertEqual([unrelated.operation_id], list(self.rows()))
+        self.assertEqual([], self.cloud.writes)
+
+    def test_approved_move_rechecks_conflicts_after_folder_confirmation(self):
+        target = str(self.root / 'Pendente')
+        mkdir = self.item('create_folder', target, target)
+        move = self.item('move', os.path.join(target, 'foto.jpg'))
+        self.save(mkdir, move)
+        self.run_items(mkdir, move)
+        self.cloud.files['folder'] = dict(id=norm(target), path=target, name='Pendente')
+        self.cloud.files['conflict'] = dict(id='other', path=move.new_value, name='foto.jpg')
+        self.run_items(check=True)
+        self.assertTrue(os.path.isfile(self.photo))
+        self.assertEqual('blocked', self.rows()[move.operation_id]['execution_state'])
+        self.assertIn('ocupado', self.rows()[move.operation_id]['execution_message'])
+
+    def test_joint_approval_still_blocks_active_op_on_file_or_child_and_allows_nested_folders(self):
+        # A) Operação ativa (applying) no próprio arquivo continua bloqueando aprovação conjunta
+        tags = self.item('add_tags', 'TagAtiva')
+        target = str(self.root / 'NovaPasta')
+        mkdir = self.item('create_folder', target, target)
+        move = self.item('move', os.path.join(target, 'foto.jpg'))
+        self.save(tags, mkdir, move)
+        self.cloud.fail_after_write = True
+        self.run_items(tags)
+        self.cloud.fail_after_write = False
+        self.assertEqual('applying', self.store.operation(tags.operation_id)['state'])
+        self.run_items(mkdir, move)
+        self.assertEqual('blocked', self.store.operation(move.operation_id)['state'])
+        self.assertIn('outra ação', self.store.operation(move.operation_id)['message'])
+
+        # B) Filho ativo (waiting_cloud) dentro de pasta movida também bloqueia aprovação conjunta
+        orig_dir = self.root / 'PastaOrig'
+        orig_dir.mkdir()
+        sub = orig_dir / 'sub.jpg'
+        sub.write_bytes(b'sub-bytes')
+        self.cloud.files['d_orig'] = dict(id='d_orig', path=str(orig_dir), name='PastaOrig',
+                                          mimeType='application/vnd.google-apps.folder')
+        self.cloud.files['d_sub'] = dict(id='d_sub', path=str(sub), name='sub.jpg',
+                                         size=str(sub.stat().st_size), md5Checksum='submd5', description='')
+        ren_child = self.item('rename', 'sub_ren.jpg', str(sub))
+        target2 = str(self.root / 'PastaDest')
+        mkdir2 = self.item('create_folder', target2, target2)
+        mv_dir = self.item('move', os.path.join(target2, 'PastaOrig'), str(orig_dir))
+        self.store.save(list(self.rows().values()) + [ren_child.to_dict(), mkdir2.to_dict(), mv_dir.to_dict()])
+        self.run_items(ren_child)
+        self.assertEqual('waiting_cloud', self.store.operation(ren_child.operation_id)['state'])
+        self.run_items(mkdir2, mv_dir)
+        self.assertEqual('blocked', self.store.operation(mv_dir.operation_id)['state'])
+        self.assertIn('outra ação', self.store.operation(mv_dir.operation_id)['message'])
+
+        # C) Cadeia de pastas pendentes aninhadas (Pai -> Filha -> foto2.jpg) continua funcionando
+        photo2 = self.root / 'foto2.jpg'
+        photo2.write_bytes(b'photo2-bytes')
+        self.cloud.files['drive-photo2'] = dict(id='drive-photo2', path=str(photo2), name='foto2.jpg',
+                                                size=str(photo2.stat().st_size), md5Checksum='p2md5', description='Brasil')
+        pai = str(self.root / 'Pai')
+        filha = str(self.root / 'Pai' / 'Filha')
+        dst2 = os.path.join(filha, 'foto2.jpg')
+        m1 = self.item('create_folder', pai, pai)
+        m2 = self.item('create_folder', filha, filha)
+        mv2 = self.item('move', dst2, str(photo2))
+        self.store.save(list(self.rows().values()) + [mv2.to_dict(), m2.to_dict(), m1.to_dict()])
+        self.run_items(m1, m2, mv2)
+        self.assertEqual('waiting_cloud', self.store.operation(m1.operation_id)['state'])
+        self.assertEqual('waiting_folder', self.store.operation(m2.operation_id)['state'])
+        self.assertEqual('waiting_folder', self.store.operation(mv2.operation_id)['state'])
+        self.cloud.files['f_pai'] = dict(id=norm(pai), path=pai, name='Pai')
+        self.run_items(check=True)
+        self.assertEqual('completed', self.store.operation(m1.operation_id)['state'])
+        self.assertEqual('waiting_cloud', self.store.operation(m2.operation_id)['state'])
+        self.assertEqual('waiting_folder', self.store.operation(mv2.operation_id)['state'])
+        self.cloud.files['f_filha'] = dict(id=norm(filha), path=filha, name='Filha')
+        self.run_items(check=True)
+        self.assertEqual('completed', self.store.operation(m2.operation_id)['state'])
+        self.assertEqual('waiting_cloud', self.store.operation(mv2.operation_id)['state'])
+        self.assertTrue(os.path.isfile(dst2))
+
+    def test_waiting_folder_can_be_removed_released_and_survives_transient_timeout(self):
+        # A) Remover da fila item em waiting_folder é permitido e marca cancelled no diário
+        target_a = str(self.root / 'PastaA')
+        m_a = self.item('create_folder', target_a, target_a)
+        mv_a = self.item('move', os.path.join(target_a, 'foto.jpg'))
+        self.save(m_a, mv_a)
+        self.run_items(m_a, mv_a)
+        self.assertEqual('waiting_folder', self.store.operation(mv_a.operation_id)['state'])
+        # Edição/sobrescrita in-place de item em waiting_folder é bloqueada
+        tampered = dict(self.rows()[mv_a.operation_id])
+        tampered['execution_state'] = 'pending'
+        tampered['execution_message'] = ''
+        with self.assertRaisesRegex(ValueError, 'aguardando pasta'):
+            self.store.save([self.rows()[m_a.operation_id], tampered])
+        self.assertEqual('waiting_folder', self.store.operation(mv_a.operation_id)['state'])
+        # Remoção explícita da fila continua permitida e marca cancelled
+        self.store.save([self.rows()[m_a.operation_id]])
+        self.assertEqual('cancelled', self.store.operation(mv_a.operation_id)['state'])
+        self.assertNotIn(mv_a.operation_id, self.store.operations(active_only=True))
+
+        # B) release_unapplied cancela espera sem efeito e devolve item para pending
+        target_b = str(self.root / 'PastaB')
+        m_b = self.item('create_folder', target_b, target_b)
+        mv_b = self.item('move', os.path.join(target_b, 'foto.jpg'))
+        self.store.save([self.rows()[m_a.operation_id], m_b.to_dict(), mv_b.to_dict()])
+        self.run_items(m_b, mv_b)
+        self.assertEqual('waiting_folder', self.store.operation(mv_b.operation_id)['state'])
+        rel = ContextEngine(self.store, self.catalog, self.cloud, self.cfg).release_unapplied([mv_b.operation_id])
+        self.assertEqual(1, rel['released'])
+        self.assertEqual('pending', self.store.operation(mv_b.operation_id)['state'])
+
+        # C) Erro transitório de rede ao retomar após pasta confirmar mantém waiting_folder
+        target_c = str(self.root / 'PastaC')
+        dst_c = os.path.join(target_c, 'foto.jpg')
+        m_c = self.item('create_folder', target_c, target_c)
+        mv_c = self.item('move', dst_c)
+        self.store.save([self.rows()[m_a.operation_id], self.rows()[m_b.operation_id], m_c.to_dict(), mv_c.to_dict()])
+        self.run_items(m_c, mv_c)
+        self.cloud.files['f_c'] = dict(id=norm(target_c), path=target_c, name='PastaC')
+        with patch.object(self.cloud, 'bind', side_effect=TimeoutError('Rede instável')):
+            self.run_items(check=True)
+        self.assertEqual('completed', self.store.operation(m_c.operation_id)['state'])
+        self.assertEqual('waiting_folder', self.store.operation(mv_c.operation_id)['state'])
+        self.assertTrue(os.path.isfile(self.photo))
+        # Na tentativa seguinte com rede estável, o movimento conclui automaticamente
+        self.run_items(check=True)
+        self.assertEqual('waiting_cloud', self.store.operation(mv_c.operation_id)['state'])
+        self.assertTrue(os.path.isfile(dst_c))
+
+        # D) create_folder legado sem new_value usa item.path no fallback de aprovação conjunta
+        pai_d = str(self.root / 'PaiD')
+        filha_d = os.path.join(pai_d, 'FilhaD')
+        m_d1 = self.item('create_folder', pai_d, pai_d)
+        m_d2 = StagingItem(norm(filha_d), 'FilhaD', filha_d, 'create_folder', '', '')
+        self.store.save(list(self.rows().values()) + [m_d1.to_dict(), m_d2.to_dict()])
+        self.run_items(m_d1, m_d2)
+        self.assertEqual('waiting_cloud', self.store.operation(m_d1.operation_id)['state'])
+        self.assertEqual('waiting_folder', self.store.operation(m_d2.operation_id)['state'])
+        self.cloud.files['f_paid'] = dict(id=norm(pai_d), path=pai_d, name='PaiD')
+        self.run_items(check=True)
+        self.assertEqual('completed', self.store.operation(m_d1.operation_id)['state'])
+        self.assertEqual('waiting_cloud', self.store.operation(m_d2.operation_id)['state'])
+        self.assertTrue(os.path.isdir(filha_d))
 
     def test_conflicting_delete_keeps_other_intentions(self):
         tags, delete = self.item('add_tags', 'Nova'), self.item('delete')

@@ -14,7 +14,7 @@ import sqlite3
 from pathlib import Path
 from PyQt6.QtCore import QThread, pyqtSignal
 from src.database.database import to_canonical_id
-from src.utils.staging_schema import StagingItem, physical_item_path
+from src.utils.staging_schema import ACTIVE_QUEUE_STATES, StagingItem, physical_item_path
 from src.services.raw_tag_sync import (
     LocalRawPairFinder,
     RAW_ONLY_TAGS_FOLDED,
@@ -24,7 +24,7 @@ from src.services.raw_tag_sync import (
 )
 
 TAG_ACTIONS = ('set_description', 'add_tags', 'remove_tags')
-ACTIVE_STATES = frozenset({'applying', 'local_applied', 'waiting_cloud', 'uncertain'})
+ACTIVE_STATES = frozenset(ACTIVE_QUEUE_STATES)
 
 
 def _identity_key(value):

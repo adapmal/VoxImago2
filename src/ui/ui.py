@@ -1327,7 +1327,7 @@ class DriveFileGalleryApp(QMainWindow):
         return True
 
     def _check_queue_confirmations(self):
-        """Somente reconcilia operações já aprovadas; nunca executa pendentes."""
+        """Confere operações aprovadas e dá continuidade a destinos recém-confirmados."""
         if getattr(self, '_closing', False):
             return
         queue = self.main_bar.staging_queue
@@ -2767,7 +2767,7 @@ class DriveFileGalleryApp(QMainWindow):
 
         norm_fpath = os.path.normpath(fpath)
         folder_path = norm_fpath if (is_dir or os.path.isdir(norm_fpath)) else os.path.normpath(os.path.dirname(norm_fpath))
-        if not folder_path or not os.path.isdir(folder_path):
+        if not folder_path or (not self.folder_tree.is_pending_folder(folder_path) and not os.path.isdir(folder_path)):
             if hasattr(self, 'status_bar') and self.status_bar:
                 self.status_bar.showMessage(f"Pasta local não encontrada: {folder_path}", 4000)
             return

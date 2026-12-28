@@ -10,12 +10,13 @@ import threading
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QTreeView,
     QHeaderView, QAbstractItemView, QPushButton, QInputDialog,
-    QMessageBox, QMenu, QStyledItemDelegate, QTreeWidget, QTreeWidgetItem
+    QMessageBox, QMenu, QStyledItemDelegate, QStyle
 )
 from PyQt6.QtGui import QFileSystemModel, QDragEnterEvent, QDragMoveEvent, QDropEvent, QCursor, QColor, QPen, QFont
 from PyQt6.QtCore import pyqtSignal, Qt, QDir, QUrl, QModelIndex, QTimer
 from src.utils.config_manager import ConfigManager
 from src.utils.path_validation import validate_path_component
+from src.ui.folder_tree_model import FolderTreeModel, path_key
 
 
 class FolderFileSystemModel(QFileSystemModel):
@@ -240,30 +241,14 @@ class FolderTreeDelegate(QStyledItemDelegate):
     def paint(self, painter, option, index):
         super().paint(painter, option, index)
         model = self.tree_view.model()
-        if model and hasattr(model, 'filePath'):
-            folder_path = os.path.normcase(os.path.normpath(model.filePath(index)))
-            from src.ui.staging_queue import StagingQueue
-            queue = StagingQueue()
-            is_staged_folder = False
-            for it in queue.items:
-                if it.action_type == 'create_folder' and os.path.normcase(os.path.normpath(it.new_value)) == folder_path:
-                    is_staged_folder = True
-                    break
-                elif it.action_type == 'move' and os.path.normcase(os.path.normpath(it.new_value)) == folder_path:
-                    is_staged_folder = True
-                    break
-
-            if is_staged_folder:
-                painter.save()
-                pen = QPen(QColor("#28A745"), 2)
-                painter.setPen(pen)
-                rect = option.rect.adjusted(1, 1, -1, -1)
-                painter.drawRect(rect)
-                painter.setPen(QColor("#28A745"))
-                font = QFont("Arial", 8, QFont.Weight.Bold)
-                painter.setFont(font)
-                painter.drawText(rect.right() - 42, rect.top() + 14, "🟢 Fila")
-                painter.restore()
+        if model and path_key(model.filePath(index)) in self.tree_view.queued_paths:
+            painter.save()
+            painter.setPen(QPen(QColor("#28A745"), 2))
+            rect = option.rect.adjusted(1, 1, -1, -1)
+            painter.drawRect(rect)
+            painter.setFont(QFont("Arial", 8, QFont.Weight.Bold))
+            painter.drawText(rect.right() - 42, rect.top() + 14, "🟢 Fila")
+            painter.restore()
 
         if index == getattr(self.tree_view, '_current_drag_target_index', None):
             painter.save()
@@ -287,6 +272,7 @@ class DropEnabledTreeView(QTreeView):
         self.setDropIndicatorShown(True)
         self.setDragDropMode(QAbstractItemView.DragDropMode.DropOnly)
         self._current_drag_target_index = None
+        self.queued_paths = set()
         self.setItemDelegate(FolderTreeDelegate(self, self))
 
     def dragEnterEvent(self, event: QDragEnterEvent):
@@ -302,9 +288,9 @@ class DropEnabledTreeView(QTreeView):
         target_valid = False
         if index.isValid():
             model = self.model()
-            if isinstance(model, QFileSystemModel):
+            if isinstance(model, FolderTreeModel):
                 path = model.filePath(index)
-                if os.path.isdir(path):
+                if path_key(path) in model.pending or os.path.isdir(path):
                     target_valid = True
                     self._current_drag_target_index = index
                     event.acceptProposedAction()
@@ -330,12 +316,12 @@ class DropEnabledTreeView(QTreeView):
             return
 
         model = self.model()
-        if not isinstance(model, QFileSystemModel):
+        if not isinstance(model, FolderTreeModel):
             event.ignore()
             return
 
         target_path = model.filePath(index)
-        if not os.path.isdir(target_path):
+        if path_key(target_path) not in model.pending and not os.path.isdir(target_path):
             event.ignore()
             return
 
@@ -360,7 +346,7 @@ class DropEnabledTreeView(QTreeView):
                         'source': 'local'
                     })
 
-        if dropped_items:
+        if isinstance(dropped_items, list) and dropped_items and all(isinstance(r, dict) for r in dropped_items):
             # O Explorer não deve interpretar o drop como movimento já realizado.
             event.setDropAction(Qt.DropAction.CopyAction)
             event.accept()
@@ -369,49 +355,6 @@ class DropEnabledTreeView(QTreeView):
             event.ignore()
 
 
-class PendingFolderTree(QTreeWidget):
-    """Destinos virtuais: drop apenas emite intenção, nunca toca no disco."""
-    filesDropped = pyqtSignal(list, str)
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setHeaderLabel('Pastas pendentes — ainda não criadas')
-        self.setAcceptDrops(True)
-        self.setDragDropMode(QAbstractItemView.DragDropMode.DropOnly)
-        self.setMaximumHeight(200)
-
-    def dragEnterEvent(self, event):
-        if event.mimeData().hasFormat('application/x-voximago-file-items') or event.mimeData().hasUrls():
-            event.acceptProposedAction()
-        else:
-            event.ignore()
-
-    def dragMoveEvent(self, event):
-        if self.itemAt(event.position().toPoint()):
-            event.acceptProposedAction()
-        else:
-            event.ignore()
-
-    def dropEvent(self, event):
-        target = self.itemAt(event.position().toPoint())
-        if not target:
-            event.ignore()
-            return
-        records = []
-        try:
-            if event.mimeData().hasFormat('application/x-voximago-file-items'):
-                records = json.loads(bytes(event.mimeData().data('application/x-voximago-file-items')).decode('utf-8'))
-            else:
-                records = [dict(path=u.toLocalFile(), file_id=u.toLocalFile(), name=os.path.basename(u.toLocalFile()), source='local')
-                           for u in event.mimeData().urls() if u.isLocalFile()]
-            if not isinstance(records, list) or not all(isinstance(r, dict) for r in records):
-                raise ValueError('Drop inválido')
-        except (ValueError, UnicodeError):
-            event.ignore()
-            return
-        self.filesDropped.emit(records, target.data(0, Qt.ItemDataRole.UserRole))
-        event.setDropAction(Qt.DropAction.CopyAction)
-        event.accept()
 
 
 class FolderTreeWidget(QWidget):
@@ -431,18 +374,18 @@ class FolderTreeWidget(QWidget):
         self._init_ui()
 
     def request_stop_background_scan(self) -> None:
-        model = getattr(self, 'model', None)
+        model = getattr(self, 'disk_model', None)
         if model is not None and hasattr(model, 'request_stop_background_scan'):
             model.request_stop_background_scan()
 
     def is_background_scan_running(self) -> bool:
-        model = getattr(self, 'model', None)
+        model = getattr(self, 'disk_model', None)
         if model is not None and hasattr(model, 'is_disk_scan_running'):
             return bool(model.is_disk_scan_running())
         return False
 
     def stop_background_scan(self, timeout: float = 2.0) -> bool:
-        model = getattr(self, 'model', None)
+        model = getattr(self, 'disk_model', None)
         if model is not None and hasattr(model, 'stop_background_scan'):
             return model.stop_background_scan(timeout=timeout)
         return True
@@ -493,14 +436,16 @@ class FolderTreeWidget(QWidget):
         layout.addLayout(header_layout)
 
         # Modelo do Sistema de Arquivos (com detecção real de subpastas para triângulos)
-        self.model = FolderFileSystemModel(self, root_dir=self.root_dir)
-        self.model.setFilter(QDir.Filter.Dirs | QDir.Filter.NoDotAndDotDot)
-        self.model.setRootPath(self.root_dir)
+        self.disk_model = FolderFileSystemModel(self, root_dir=self.root_dir)
+        self.disk_model.setFilter(QDir.Filter.Dirs | QDir.Filter.NoDotAndDotDot)
+        self.disk_model.setRootPath(self.root_dir)
+        self.model = FolderTreeModel(self.disk_model, self.root_dir,
+                                     self.style().standardIcon(QStyle.StandardPixmap.SP_DirIcon), self)
 
         # Componente TreeView com suporte a Drop
         self.tree_view = DropEnabledTreeView(self)
         self.tree_view.setModel(self.model)
-        self.tree_view.setRootIndex(self.model.index(self.root_dir))
+        self.tree_view.expanded.connect(self.model.open_folder)
 
         # Ocultar colunas secundárias
         self.tree_view.hideColumn(1)
@@ -520,12 +465,6 @@ class FolderTreeWidget(QWidget):
         self.tree_view.filesDropped.connect(self.filesDroppedOnFolder.emit)
         layout.addWidget(self.tree_view)
 
-        self.pending_tree = PendingFolderTree(self)
-        self.pending_tree.filesDropped.connect(self.filesDroppedOnFolder.emit)
-        self.pending_tree.itemClicked.connect(self._select_pending_folder)
-        self.pending_tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        self.pending_tree.customContextMenuRequested.connect(self._pending_context_menu)
-        layout.addWidget(self.pending_tree)
         from src.ui.staging_queue import StagingQueue
         StagingQueue().queueChanged.connect(self._refresh_pending_folders)
         self._refresh_pending_folders()
@@ -535,34 +474,15 @@ class FolderTreeWidget(QWidget):
 
     def _refresh_pending_folders(self, *_):
         from src.ui.staging_queue import StagingQueue
-        self.pending_tree.clear()
-        self._pending_paths = set()
-        for item in StagingQueue().items:
-            if item.action_type != 'create_folder' or item.execution_state not in ('pending', 'blocked'):
-                continue
-            path = item.new_value or item.path
-            if not path:
-                continue
-            self._pending_paths.add(os.path.normcase(os.path.normpath(path)))
-            node = QTreeWidgetItem([path])
-            node.setData(0, Qt.ItemDataRole.UserRole, path)
-            node.setToolTip(0, 'Pasta virtual. Só será criada após aprovar a execução na Fila.')
-            self.pending_tree.addTopLevelItem(node)
-        self.pending_tree.setVisible(bool(self._pending_paths))
+        items = StagingQueue().items
+        self.tree_view.queued_paths = {path_key(i.new_value) for i in items
+                                      if i.action_type in ('create_folder', 'move') and i.new_value}
+        self.model.set_pending([i.new_value or i.path for i in items
+                                if i.action_type == 'create_folder' and (i.new_value or i.path)])
+        self.tree_view.viewport().update()
 
-    def _select_pending_folder(self, node, column=0):
-        self.tree_view.selectionModel().blockSignals(True)
-        self.tree_view.clearSelection()
-        self.tree_view.selectionModel().blockSignals(False)
-        self.folderSelected.emit(node.data(0, Qt.ItemDataRole.UserRole))
-
-    def _pending_context_menu(self, position):
-        node = self.pending_tree.itemAt(position)
-        if node:
-            menu = QMenu(self)
-            action = menu.addAction('Agendar subpasta aqui…')
-            action.triggered.connect(lambda: self.create_new_folder(node.data(0, Qt.ItemDataRole.UserRole)))
-            menu.exec(self.pending_tree.viewport().mapToGlobal(position))
+    def is_pending_folder(self, path):
+        return bool(path and path_key(path) in self.model.pending)
 
     def _copy_path_to_clipboard(self, target_path):
         from PyQt6.QtWidgets import QApplication
@@ -578,6 +498,10 @@ class FolderTreeWidget(QWidget):
         target_path = self.model.filePath(index) if index.isValid() else self.root_dir
 
         menu = QMenu(self)
+        if path_key(target_path) in self.model.pending:
+            menu.addAction('Agendar subpasta aqui…', lambda: self.create_new_folder(target_path))
+            menu.exec(self.tree_view.viewport().mapToGlobal(position))
+            return
         action_copy_path = menu.addAction("📋 Copiar Caminho")
         action_open_explorer = menu.addAction("📂 Abrir no Explorer")
         menu.addSeparator()
@@ -715,33 +639,34 @@ class FolderTreeWidget(QWidget):
         """
         # 1. Salvar caminhos de pastas atualmente expandidas e a seleção atual
         expanded_paths = []
-        for p in list(self.model._known_parent_folders):
-            idx = self.model.index(p)
+        for p in self.model.opened_paths():
+            idx = self.model.index_for_path(p)
             if idx.isValid() and self.tree_view.isExpanded(idx):
                 expanded_paths.append(p)
 
         selected_path = None
         indexes = self.tree_view.selectedIndexes()
-        if indexes and self.model.isDir(indexes[0]):
+        if indexes:
             selected_path = self.model.filePath(indexes[0])
 
         # 2. Recarregar o cache com DB + varredura rápida de diretórios no disco
-        self.model.refresh_subdirs_cache(self.root_dir)
+        self.disk_model.refresh_subdirs_cache(self.root_dir)
 
         # 3. Forçar o QFileSystemModel a invalidar seu cache interno e reler do disco
-        self.model.setRootPath("")
-        self.model.setRootPath(self.root_dir)
-        self.tree_view.setRootIndex(self.model.index(self.root_dir))
+        self.disk_model.setRootPath("")
+        self.disk_model.setRootPath(self.root_dir)
+        self.model.set_root(self.root_dir)
+        self._refresh_pending_folders()
 
         # 4. Restaurar expansões anteriores
         for p in sorted(expanded_paths, key=len):
-            idx = self.model.index(p)
+            idx = self.model.index_for_path(p)
             if idx.isValid():
                 self.tree_view.expand(idx)
 
         # 5. Se o usuário clicou em uma pasta específica para recarregar ou tinha uma selecionada, expandir e selecionar
         expand_target = target_to_expand if (target_to_expand and target_to_expand != self.root_dir) else selected_path
-        if expand_target and os.path.exists(expand_target):
+        if expand_target:
             self.select_and_expand_folder(expand_target)
 
         # 6. Sincronizar on-the-fly a pasta alvo no SQLite se aplicável
@@ -766,10 +691,6 @@ class FolderTreeWidget(QWidget):
             return
 
         if not target_parent_path:
-            selected_virtual = self.pending_tree.selectedItems()
-            if selected_virtual and not self.tree_view.selectedIndexes():
-                target_parent_path = selected_virtual[0].data(0, Qt.ItemDataRole.UserRole)
-        if not target_parent_path:
             indexes = self.tree_view.selectedIndexes()
             if indexes:
                 target_parent_path = self.model.filePath(indexes[0])
@@ -777,7 +698,7 @@ class FolderTreeWidget(QWidget):
                 target_parent_path = self.root_dir
 
         if not target_parent_path or (not os.path.exists(target_parent_path)
-                and os.path.normcase(os.path.normpath(target_parent_path)) not in self._pending_paths):
+                and path_key(target_parent_path) not in self.model.pending):
             target_parent_path = self.root_dir
 
         parent_name = os.path.basename(target_parent_path) or target_parent_path
@@ -811,12 +732,12 @@ class FolderTreeWidget(QWidget):
                 QMessageBox.information(self, "Pasta em Fila", f"A pasta '{folder_name}' já está agendada na Fila de Revisão.")
                 return
 
-        # Intenção somente. A seção virtual aceita drops sem criar um placeholder.
+        # O nó virtual aceita drops antes da criação física.
         st_item = StagingItem(new_path, folder_name, new_path, 'create_folder', old_value="", new_value=new_path)
         if not queue.add_item(st_item):
             return
         self._refresh_pending_folders()
-        self.folderSelected.emit(new_path)
+        self.select_and_expand_folder(new_path)
         
         win = self.window()
         if hasattr(win, 'status_bar') and win.status_bar:
@@ -830,7 +751,7 @@ class FolderTreeWidget(QWidget):
         else:
             # Se foi marcado, verifica se há uma pasta selecionada
             indexes = self.tree_view.selectedIndexes()
-            if indexes and self.model.isDir(indexes[0]):
+            if indexes:
                 folder_p = self.model.filePath(indexes[0])
                 self._update_header_for_folder(folder_p)
                 self.folderSelected.emit(folder_p)
@@ -839,7 +760,7 @@ class FolderTreeWidget(QWidget):
                 self.btn_filter_toggle.setText("🌐 Todo o Acervo")
 
     def _update_header_for_folder(self, folder_path):
-        if folder_path and os.path.exists(folder_path):
+        if folder_path and (path_key(folder_path) in self.model.pending or os.path.exists(folder_path)):
             folder_name = os.path.basename(folder_path) or folder_path
             self.btn_filter_toggle.blockSignals(True)
             self.btn_filter_toggle.setChecked(True)
@@ -862,8 +783,7 @@ class FolderTreeWidget(QWidget):
         if getattr(self, '_suppress_selection_signal', False):
             return
         indexes = self.tree_view.selectedIndexes()
-        if indexes and self.model.isDir(indexes[0]):
-            self.pending_tree.clearSelection()
+        if indexes:
             folder_path = self.model.filePath(indexes[0])
             if folder_path:
                 self._update_header_for_folder(folder_path)
@@ -880,21 +800,16 @@ class FolderTreeWidget(QWidget):
     def set_root_directory(self, path):
         if path and os.path.exists(path):
             self.root_dir = path
-            self.model.refresh_subdirs_cache(self.root_dir)
-            self.model.setRootPath("")
-            self.model.setRootPath(self.root_dir)
-            self.tree_view.setRootIndex(self.model.index(self.root_dir))
+            self.disk_model.refresh_subdirs_cache(self.root_dir)
+            self.disk_model.setRootPath("")
+            self.disk_model.setRootPath(self.root_dir)
+            self.model.set_root(self.root_dir)
+            self._refresh_pending_folders()
             self.clear_folder_selection()
 
     def select_and_expand_folder(self, folder_path):
         """Expande os níveis intermediários e seleciona a pasta alvo na árvore."""
-        for index in range(self.pending_tree.topLevelItemCount()):
-            node = self.pending_tree.topLevelItem(index)
-            if os.path.normcase(node.data(0, Qt.ItemDataRole.UserRole)) == os.path.normcase(folder_path or ''):
-                self.pending_tree.setCurrentItem(node)
-                self._select_pending_folder(node)
-                return True
-        if not folder_path or not os.path.exists(folder_path):
+        if not folder_path or (path_key(folder_path) not in self.model.pending and not os.path.exists(folder_path)):
             return False
 
         norm_p = os.path.normpath(folder_path)
@@ -918,11 +833,11 @@ class FolderTreeWidget(QWidget):
 
         # Expandir de cima para baixo
         for p in reversed(ancestors):
-            idx = self.model.index(p)
+            idx = self.model.index_for_path(p)
             if idx.isValid():
                 self.tree_view.expand(idx)
 
-        target_idx = self.model.index(norm_p)
+        target_idx = self.model.index_for_path(norm_p)
         if not target_idx.isValid():
             return False
 
@@ -936,9 +851,9 @@ class FolderTreeWidget(QWidget):
         self.tree_view.scrollTo(target_idx, QAbstractItemView.ScrollHint.PositionAtCenter)
         QTimer.singleShot(
             120,
-            lambda idx=target_idx: (
-                self.tree_view.scrollTo(idx, QAbstractItemView.ScrollHint.PositionAtCenter)
-                if idx.isValid() and self.tree_view.currentIndex() == idx
+            lambda: (
+                self.tree_view.scrollTo(self.tree_view.currentIndex(), QAbstractItemView.ScrollHint.PositionAtCenter)
+                if self.tree_view.currentIndex().isValid() and path_key(self.model.filePath(self.tree_view.currentIndex())) == norm_cf
                 else None
             ),
         )

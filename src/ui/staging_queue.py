@@ -836,7 +836,7 @@ class StagingQueueDialog(QDialog):
 
         state = getattr(item, 'execution_state', 'pending')
         labels = dict(blocked='BLOQUEADO', applying='RESULTADO A CONFERIR', local_applied='APLICADO LOCALMENTE',
-                      waiting_cloud='AGUARDANDO DRIVE', uncertain='RESULTADO INCERTO')
+                      waiting_cloud='AGUARDANDO DRIVE', waiting_folder='AGUARDANDO PASTA', uncertain='RESULTADO INCERTO')
         if state in labels:
             text += ' — ' + labels[state]
         list_item.setText(text)
@@ -847,6 +847,7 @@ class StagingQueueDialog(QDialog):
             'applying': '#FFB74D',
             'local_applied': '#FFD54F',
             'waiting_cloud': '#FFD54F',
+            'waiting_folder': '#FFD54F',
         }
         if state in state_colors:
             list_item.setForeground(QColor(state_colors[state]))
@@ -871,6 +872,7 @@ class StagingQueueDialog(QDialog):
                         'applying': ('⚠️ RESULTADO A CONFERIR', '#FFA726', '#FFE0B2'),
                         'local_applied': ('☁️ APLICADO LOCALMENTE', '#FFD54F', '#FFF9C4'),
                         'waiting_cloud': ('☁️ AGUARDANDO DRIVE', '#FFD54F', '#FFF9C4'),
+                        'waiting_folder': ('🕒 AGUARDANDO PASTA', '#FFD54F', '#FFF9C4'),
                     }
                     title, title_color, body_color = banner_meta.get(
                         state, ('ℹ️ STATUS', '#64B5F6', '#E0E0E0')
@@ -1197,7 +1199,7 @@ class StagingQueueDialog(QDialog):
         message = self._context_failure or (
             f'Confirmados no Drive: {result.get("completed", 0)}; aguardando/conferência: {result.get("waiting", 0)}{blocked_part}. '
             f'Tentativas liberadas após revisão: {result.get("released", 0)}. '
-            'Operações dependentes permanecem na fila para nova aprovação quando liberadas.\n'
+            'Operações em “Aguardando pasta” continuam automaticamente após a confirmação no Drive.\n'
             + '\n'.join(result.get('errors', [])[:15]))
         self._context_report_message = message
         self.details_label.setText(message)

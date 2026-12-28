@@ -8,7 +8,7 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
-from src.utils.staging_schema import MAX_QUEUE_FILE_BYTES, MAX_QUEUE_ITEMS, StagingItem
+from src.utils.staging_schema import MAX_QUEUE_FILE_BYTES, MAX_QUEUE_ITEMS, PROTECTED_QUEUE_STATES, StagingItem
 
 
 def validated_records(records):
@@ -101,11 +101,18 @@ class QueueStore:
             self.check_revision(connection)
             previous = dict(connection.execute('SELECT id,payload FROM items'))
             protected = {row[0] for row in connection.execute(
-                "SELECT id FROM context_operations WHERE state IN ('applying','local_applied','waiting_cloud','uncertain')")}
+                f"SELECT id FROM context_operations WHERE state IN ({','.join('?' for _ in PROTECTED_QUEUE_STATES)})",
+                PROTECTED_QUEUE_STATES)}
+            waiting_folder_ids = {row[0] for row in connection.execute(
+                "SELECT id FROM context_operations WHERE state='waiting_folder'")}
             incoming = {r['operation_id']: r for r in records}
             for key in protected:
                 if key in previous and incoming.get(key) != json.loads(previous[key]):
                     raise ValueError('Há operações aplicadas ou incertas. Confira a sincronização antes de remover, editar ou recuperar estes itens.')
+            for key in waiting_folder_ids:
+                # Permite remover (cancelar antes da execução), mas proíbe editar/sobrescrever in-place.
+                if key in previous and key in incoming and incoming[key] != json.loads(previous[key]):
+                    raise ValueError('Há operações aguardando pasta. Remova ou libere a espera antes de editar ou restaurar estes itens.')
             ids = set()
             for position, record in enumerate(records):
                 key = record['operation_id']
@@ -115,7 +122,24 @@ class QueueStore:
                     connection.execute('INSERT OR REPLACE INTO items VALUES (?,?,?)', (key, position, payload))
                 else:
                     connection.execute('UPDATE items SET position=? WHERE id=? AND position!=?', (position, key, position))
-            connection.executemany('DELETE FROM items WHERE id=?', [(key,) for key in previous.keys() - ids])
+            removed_ids = previous.keys() - ids
+            connection.executemany('DELETE FROM items WHERE id=?', [(key,) for key in removed_ids])
+            if removed_ids:
+                waiting_removed = {
+                    row[0] for row in connection.execute(
+                        "SELECT id FROM context_operations WHERE state='waiting_folder'"
+                    )
+                } & removed_ids
+                for key in waiting_removed:
+                    msg = 'Item em espera de pasta removido da fila antes da execução.'
+                    connection.execute(
+                        "UPDATE context_operations SET state='cancelled', message=? WHERE id=?",
+                        (msg, key),
+                    )
+                    connection.execute(
+                        'INSERT INTO context_events(operation_id,state,payload,created) VALUES (?,?,?,?)',
+                        (key, 'cancelled', json.dumps(dict(intent=json.loads(previous[key]), result={}, message=msg)), time.time()),
+                    )
             if completed:
                 connection.execute('INSERT OR REPLACE INTO execution VALUES (?,?,?)', (completed, 'completed', time.time()))
             connection.execute("INSERT OR REPLACE INTO metadata VALUES ('initialized','1')")

@@ -832,7 +832,7 @@ class list_update:
 
     @staticmethod
     def load_next_batch(app):
-        if app.is_loading or app.all_files_loaded:
+        if getattr(app, '_closing', False) or app.is_loading or app.all_files_loaded:
             return
 
         app.is_loading = True
@@ -853,6 +853,9 @@ class list_update:
                 app.current_page == 0 and getattr(app, 'current_folder_path_filter', None)
             )
             folder_to_sync = app.current_folder_path_filter if should_schedule_sync else None
+            tree = getattr(app, 'folder_tree', None)
+            if folder_to_sync and tree and getattr(tree, 'is_pending_folder', lambda p: False)(folder_to_sync):
+                folder_to_sync = None
 
             search_all_sources = bool(
                 app.search_term and app.is_authenticated)

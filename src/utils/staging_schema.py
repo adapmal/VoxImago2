@@ -14,6 +14,8 @@ ALLOWED_ACTION_TYPES = {
 MAX_QUEUE_ITEMS = 100000
 MAX_QUEUE_FILE_BYTES = 64 * 1024 * 1024
 MAX_QUEUE_TEXT_LENGTH = 1024 * 1024
+PROTECTED_QUEUE_STATES = ('applying', 'local_applied', 'waiting_cloud', 'uncertain')
+ACTIVE_QUEUE_STATES = (*PROTECTED_QUEUE_STATES, 'waiting_folder')
 
 
 def physical_item_path(item):
@@ -87,7 +89,7 @@ class StagingItem:
             if not isinstance(value, str) or len(value) > MAX_QUEUE_TEXT_LENGTH:
                 raise ValueError(f'Campo {field} inválido.')
             setattr(item, field, value)
-        if item.execution_state not in ('pending', 'blocked', 'applying', 'local_applied', 'waiting_cloud', 'uncertain'):
+        if item.execution_state not in ('pending', 'blocked', *ACTIVE_QUEUE_STATES):
             raise ValueError('Estado de execução inválido.')
         item.validate()
         return item

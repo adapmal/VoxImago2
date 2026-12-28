@@ -62,6 +62,13 @@ class AppSmokeTests(unittest.TestCase):
                     if window is not None:
                         window.details_panel.staging_queue.timer.stop()
                         window.close()
+                        for thread in list(getattr(window, '_folder_sync_threads', []) or []):
+                            try:
+                                if thread is not None and thread.isRunning():
+                                    thread.cancel()
+                                    thread.wait(3000)
+                            except RuntimeError:
+                                pass
                         window.indexer.close()
                         window.deleteLater()
                         self.app.processEvents()
@@ -90,16 +97,110 @@ class AppSmokeTests(unittest.TestCase):
             target = root / 'Nova'
             self.assertFalse(target.exists())
             self.assertEqual(1, len(queue.items))
-            self.assertEqual(1, tree.pending_tree.topLevelItemCount())
+            idx = tree.tree_view.currentIndex()
+            self.assertEqual('Nova', idx.data())
+            self.assertIn('fila', idx.data(Qt.ItemDataRole.ToolTipRole))
+            self.assertEqual(str(target), tree.model.filePath(idx))
             with patch('src.ui.folder_tree_widget.QInputDialog.getText', return_value=('Filha', True)):
                 tree.create_new_folder(str(target))
             self.assertFalse((target / 'Filha').exists())
             self.assertEqual(2, len(queue.items))
+            self.assertEqual('Filha', tree.tree_view.currentIndex().data())
+            self.assertEqual('Nova', tree.tree_view.currentIndex().parent().data())
+            self.assertTrue(tree.tree_view.isExpanded(tree.tree_view.currentIndex().parent()))
             # Uma pasta criada externamente não pertence à prévia; limpar não a apaga.
             target.mkdir()
             queue.clear(discard_placeholder=True)
             self.assertTrue(target.exists())
-            self.assertEqual(0, tree.pending_tree.topLevelItemCount())
+            self.assertFalse(tree.model.pending)
+            self.assertTrue(tree.model.index_for_path(str(target)).isValid())
+            self.assertFalse(tree.model.index_for_path(str(target / 'Filha')).isValid())
+
+    def test_folder_tree_model_preserves_nested_pending_haschildren_and_case_insensitive_sort(self):
+        import time
+        from PyQt6.QtCore import QDir
+        from PyQt6.QtWidgets import QStyle
+        from src.ui.folder_tree_model import FolderTreeModel, path_key
+        from src.ui.folder_tree_widget import FolderFileSystemModel
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'Acervo'
+            (root / '2025' / 'Evento').mkdir(parents=True)
+            (root / '2025' / 'Outro').mkdir(parents=True)
+            (root / '2025' / 'beta').mkdir(parents=True)
+            (root / 'Deep' / 'Mid').mkdir(parents=True)
+            leaf = root / '2026' / 'FolhaNova'
+            (leaf / 'SubDentro').mkdir(parents=True)
+
+            disk_model = FolderFileSystemModel(None, root_dir=None)
+            disk_model.setFilter(QDir.Filter.Dirs | QDir.Filter.NoDotAndDotDot)
+            disk_model.setRootPath(str(root))
+            icon = self.app.style().standardIcon(QStyle.StandardPixmap.SP_DirIcon)
+            model = FolderTreeModel(disk_model, str(root), icon, None)
+            try:
+                # 1) Pendente aninhada em Deep\Mid\Leaf não some quando open_folder roda com rowCount==0
+                pending_leaf = str(root / 'Deep' / 'Mid' / 'Leaf')
+                model.set_pending([pending_leaf])
+                with patch.object(disk_model, 'rowCount', return_value=0):
+                    idx_deep = model.index_for_path(str(root / 'Deep'))
+                    model.open_folder(idx_deep)
+                    self.assertIn(path_key(str(root / 'Deep' / 'Mid')), model._nodes)
+                    self.assertIn(path_key(pending_leaf), model._nodes)
+                model._refresh_loaded(str(root / 'Deep'))
+                self.assertIn(path_key(pending_leaf), model._nodes)
+
+                # Remover Leaf limpa também o nó intermediário apenas se não existir no disco
+                # (Mid existe no disco; testamos um ancestral puramente virtual VirtPai\VirtFilha)
+                virt_child = str(root / 'VirtPai' / 'VirtFilha')
+                model.set_pending([pending_leaf, virt_child])
+                self.assertIn(path_key(str(root / 'VirtPai')), model._nodes)
+                model.set_pending([pending_leaf])
+                self.assertNotIn(path_key(str(root / 'VirtPai')), model._nodes)
+
+                # 2) hasChildren reflete rowCount>0 do QFileSystemModel mesmo fora de _known_parent_folders
+                d_2026 = disk_model.index(str(root / '2026'))
+                disk_model.fetchMore(d_2026)
+                d_leaf = disk_model.index(str(leaf))
+                disk_model.fetchMore(d_leaf)
+                for _ in range(40):
+                    self.app.processEvents()
+                    if disk_model.rowCount(d_leaf) > 0:
+                        break
+                    time.sleep(0.02)
+                idx_2026 = model.index_for_path(str(root / '2026'))
+                model.open_folder(idx_2026)
+                idx_leaf = model.index_for_path(str(leaf))
+                self.assertTrue(model.hasChildren(idx_leaf))
+
+                # 3) Ordenação insensível a maiúsculas/minúsculas inclusive ao adicionar pasta pendente
+                idx_2025 = model.index_for_path(str(root / '2025'))
+                model.open_folder(idx_2025)
+                for _ in range(40):
+                    self.app.processEvents()
+                    if model.rowCount(idx_2025) >= 3:
+                        break
+                    time.sleep(0.02)
+                model.set_pending([pending_leaf, str(root / '2025' / 'AAA_Nova')])
+                idx_2025 = model.index_for_path(str(root / '2025'))
+                names = [model.index(r, 0, idx_2025).data() for r in range(model.rowCount(idx_2025))]
+                self.assertEqual(['AAA_Nova', 'beta', 'Evento', 'Outro'], names)
+
+                # 4) Pasta ancestral vinda em minúsculas da fila recupera a grafia real do disco
+                (root / 'Missionários').mkdir()
+                lower_pending = str(root / 'missionários' / 'mano')
+                model.set_pending([lower_pending])
+                for _ in range(40):
+                    self.app.processEvents()
+                    idx_m = model.index_for_path(str(root / 'Missionários'))
+                    if idx_m.isValid() and idx_m.data() == 'Missionários':
+                        break
+                    time.sleep(0.02)
+                self.assertEqual('Missionários', model.index_for_path(str(root / 'Missionários')).data())
+            finally:
+                disk_model.stop_background_scan(timeout=2.0)
+                model.deleteLater()
+                disk_model.deleteLater()
+                self.app.processEvents()
 
     def test_delete_queue_preserves_page_scroll_and_selection(self):
         with (

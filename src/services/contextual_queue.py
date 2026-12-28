@@ -5,6 +5,7 @@ autoriza repetir uma escrita incerta. A API escreve somente descrições, com ET
 """
 import json
 import os
+import socket
 import sqlite3
 import time
 import uuid
@@ -13,9 +14,9 @@ from pathlib import Path
 from PyQt6.QtCore import QThread, pyqtSignal
 
 from src.utils.queue_store import QueueStore
-from src.utils.staging_schema import StagingItem
+from src.utils.staging_schema import ACTIVE_QUEUE_STATES as ACTIVE, StagingItem
 from src.utils.path_validation import configured_operation_roots, validate_path_in_roots
-from src.services.drive_retry import execute_drive_read
+from src.services.drive_retry import execute_drive_read, is_retryable_drive_read_error
 from src.services.hash_deduplicator import DedupCancelled, DriveCatalog, FOLDER_MIME, private_service, escape_query
 from src.database.search import SearchEngine
 from src.drive.match import extract_drive_file_id, normalize_aggressive
@@ -24,7 +25,6 @@ from src.services.name_safety import name_key
 from src.utils.exif_utils import strip_win_long_path_prefix, win_long_path
 
 TAGS = ('add_tags', 'remove_tags', 'set_description')
-ACTIVE = ('applying', 'local_applied', 'waiting_cloud', 'uncertain')
 
 
 def norm(path):
@@ -61,6 +61,10 @@ def same_file(path, stamp):
         return False
 
 
+def _is_transient_read_error(exc):
+    return isinstance(exc, (TimeoutError, ConnectionError, socket.timeout)) or is_retryable_drive_read_error(exc)
+
+
 def queue_conflict(item, others):
     """Exclusão nunca descarta outras intenções silenciosamente."""
     for other in others:
@@ -81,7 +85,8 @@ class ContextStore(QueueStore):
         with self.connect() as conn:
             return {row[0]: dict(asset=row[1], state=row[2], payload=json.loads(row[3]), message=row[4])
                     for row in conn.execute('SELECT id,asset,state,payload,message FROM context_operations' +
-                        (" WHERE state IN ('applying','local_applied','waiting_cloud','uncertain')" if active_only else ''))}
+                        (f" WHERE state IN ({','.join('?' for _ in ACTIVE)})" if active_only else ''),
+                        ACTIVE if active_only else ())}
 
     def operation(self, operation_id):
         with self.connect() as conn:
@@ -111,14 +116,14 @@ class ContextStore(QueueStore):
                          (item.operation_id, state, json.dumps(dict(intent=item.to_dict(), result=payload, message=message)), time.time()))
             for row in [item, *changed]:
                 conn.execute('UPDATE items SET payload=? WHERE id=?', (json.dumps(row.to_dict()), row.operation_id))
-            if payload.get('old_path') and item.asset_id:
+            if payload.get('old_path') and item.asset_id and state != 'waiting_folder':
                 path = payload.get('new_path') if state in ('waiting_cloud', 'completed') else payload['old_path']
                 conn.execute('INSERT OR REPLACE INTO context_assets VALUES (?,?,?)',
                              (item.asset_id, identity_key(path), payload.get('drive_id', '')))
             for row in changed:
                 if row.asset_id:
                     conn.execute('UPDATE context_assets SET path=? WHERE id=?', (norm(row.path), row.asset_id))
-            if state in ACTIVE:
+            if state in ACTIVE and state != 'waiting_folder':
                 conn.execute('INSERT OR REPLACE INTO execution VALUES (?,?,?)', (item.operation_id, 'uncertain', time.time()))
             if reset:
                 conn.execute('DELETE FROM execution WHERE id=?', (item.operation_id,))
@@ -394,10 +399,11 @@ class ContextEngine:
         if os.path.splitdrive(path)[0].upper() == 'O:' or not valid:
             raise ValueError('Caminho bloqueado: ' + (error or path))
 
-    def pending_dependency(self, item):
+    def pending_dependency(self, item, ignore_operation_ids=()):
+        ignored = set(ignore_operation_ids or ())
         states = self.store.operations(active_only=True)
         for other in self.items:
-            if other.operation_id == item.operation_id:
+            if other.operation_id == item.operation_id or other.operation_id in ignored:
                 continue
             op = states.get(other.operation_id)
             if op and op['state'] in ACTIVE:
@@ -409,7 +415,21 @@ class ContextEngine:
                     return 'Aguardando confirmação/reconciliação de outra ação deste arquivo ou pasta.'
         return queue_conflict(item, self.items)
 
-    def prepare(self, item):
+    def _folder_chain_ids(self, dest_parent_path, folder_id):
+        """IDs das criações de pasta em espera estritamente na cadeia ancestral do destino."""
+        ignored = {folder_id} if folder_id else set()
+        states = self.store.operations(active_only=True)
+        for other in self.items:
+            if other.action_type != 'create_folder':
+                continue
+            op = states.get(other.operation_id)
+            if op and op['state'] in ('waiting_cloud', 'waiting_folder'):
+                created_path = op['payload'].get('new_path') or other.new_value or other.path
+                if created_path and under(dest_parent_path, created_path):
+                    ignored.add(other.operation_id)
+        return ignored
+
+    def prepare(self, item, *, defer_destination=False, ignore_operation_ids=()):
         item.validate()
         if self.cfg.is_read_only():
             raise ValueError('Modo somente leitura.')
@@ -417,7 +437,7 @@ class ContextEngine:
         item.asset_id = asset
         if item.path and norm(current) != norm(item.path):
             raise ValueError('Referência antiga do arquivo. Reabra/revise a fila antes de executar.')
-        dependency = self.pending_dependency(item)
+        dependency = self.pending_dependency(item, ignore_operation_ids=ignore_operation_ids)
         if dependency:
             raise ValueError(dependency)
         old = item.path or item.file_id
@@ -430,12 +450,14 @@ class ContextEngine:
             self.allowed(new)
             if os.path.exists(win_long_path(new)):
                 raise ValueError('A pasta já existe. Nenhuma criação será presumida como concluída; revise o item legado.')
+            payload['new_path'] = new
+            if defer_destination:
+                return payload
             if not os.path.isdir(win_long_path(os.path.dirname(new))):
                 raise ValueError('Execute primeiro a criação da pasta pai selecionada na fila.')
-            self.cloud.folder(os.path.dirname(new))
-            if self.cloud.children(self.cloud.folder(os.path.dirname(new)), os.path.basename(new)):
+            payload['destination_parent'] = self.cloud.folder(os.path.dirname(new))
+            if self.cloud.children(payload['destination_parent'], os.path.basename(new)):
                 raise ValueError('Já existe item com este nome no Drive. Aguarde a sincronização e revise.')
-            payload['new_path'] = new
             return payload
         if action not in (*TAGS, 'move', 'rename', 'delete'):
             raise ValueError('Esta ação legada exige revisão; use a ferramenta específica.')
@@ -464,6 +486,9 @@ class ContextEngine:
                 raise ValueError('Não mover pasta para dentro de si mesma.')
             if os.path.splitdrive(old)[0].lower() != os.path.splitdrive(new)[0].lower():
                 raise ValueError('Movimento entre unidades exige revisão separada; não copiar/baixar automaticamente.')
+            payload['new_path'] = new
+            if defer_destination:
+                return payload
             if not os.path.isdir(win_long_path(os.path.dirname(new))):
                 raise ValueError('Pasta de destino ainda não existe. Aprove e execute a criação primeiro.')
             if norm(old) != norm(new) and os.path.exists(win_long_path(new)):
@@ -471,7 +496,6 @@ class ContextEngine:
             parent_id = self.cloud.folder(os.path.dirname(new))
             self.check_destination(remote, parent_id, os.path.basename(new), action == 'move')
             payload.update(destination_parent=parent_id, remote=remote)
-            payload['new_path'] = new
         return payload
 
     def check_destination(self, remote, parent, name, check_hash):
@@ -574,12 +598,36 @@ class ContextEngine:
         self.items.remove(item)
         self.completed += 1
 
+    def _resume_after_folder(self, item, approval):
+        parent = self.store.operation(approval['folder_operation'])
+        target_value = (item.new_value or item.path) if item.action_type == 'create_folder' else item.new_value
+        parent_path = os.path.dirname(target_value)
+        if (not parent or parent['payload'].get('action') != 'create_folder'
+                or norm(parent['payload'].get('new_path')) != norm(parent_path)
+                or item.action_type != approval['action']
+                or norm(item.path) != norm(approval['old_path'])
+                or norm(target_value) != norm(approval['new_path'])):
+            raise ValueError('A operação ou a pasta aprovada mudou. Revise a fila.')
+        if parent['state'] in ('waiting_cloud', 'waiting_folder'):
+            return None
+        if parent['state'] != 'completed' or not parent['payload'].get('drive_id'):
+            raise ValueError('A criação da pasta de destino exige revisão antes de continuar.')
+        payload = self.prepare(item)
+        if payload['destination_parent'] != parent['payload']['drive_id']:
+            raise ValueError('A pasta de destino no Drive difere da criação aprovada.')
+        if item.action_type == 'move' and (payload['drive_id'] != approval['drive_id']
+                or not same_file(item.path, approval['stamp'])):
+            raise ValueError('O arquivo aprovado para movimento mudou durante a espera.')
+        return payload
+
     def run(self, selected=(), check_only=False):
         selected = set(selected)
         errors = []
         cancelled_now = False
         # Pastas explicitamente aprovadas são criadas antes de seus dependentes.
         ordered = sorted(list(self.items), key=lambda i: (0, i.path.count(os.sep)) if i.action_type == 'create_folder' else (1, 0))
+        approved_folders = {norm(i.new_value or i.path): i.operation_id for i in ordered
+                            if not check_only and i.action_type == 'create_folder' and i.operation_id in selected}
         for number, item in enumerate(ordered, 1):
             if self.cancelled():
                 cancelled_now = True
@@ -590,18 +638,41 @@ class ContextEngine:
                     or not check_only and item.operation_id not in selected):
                 continue
             self.progress(number, len(ordered), item.file_name)
+            waiting_folder = False
             try:
-                if active:
+                waiting_folder = active and op['state'] == 'waiting_folder'
+                if active and not waiting_folder:
                     self.check_one(item, op)
                     continue
-                if item.execution_state in ACTIVE:
+                if item.execution_state in ACTIVE and not waiting_folder:
                     self.store.record(item, 'uncertain', dict(action=item.action_type, missing_journal=True),
                                       'Execução importada sem diário local; não repetir.')
                     raise ValueError('Execução importada sem diário local; confira na instalação de origem.')
                 with self.store.connect() as conn:
                     if conn.execute('SELECT 1 FROM execution WHERE id=?', (item.operation_id,)).fetchone():
                         raise ValueError('Operação legada executada/incerta. Revise sem recriar o ID para repetir.')
-                payload = self.prepare(item)
+                if waiting_folder:
+                    payload = self._resume_after_folder(item, op['payload'])
+                    if payload is None:
+                        continue
+                else:
+                    target_value = (item.new_value or item.path) if item.action_type == 'create_folder' else item.new_value
+                    dest_parent_path = os.path.dirname(target_value) if item.action_type in ('move', 'create_folder') else ''
+                    folder_id = approved_folders.get(norm(dest_parent_path)) if dest_parent_path else None
+                    folder = self.store.operation(folder_id) if folder_id else None
+                    if folder_id and (not folder or folder['state'] not in ('completed', 'waiting_cloud', 'waiting_folder')):
+                        raise ValueError('A criação da pasta de destino exige revisão antes de continuar.')
+                    if folder and folder['state'] != 'completed':
+                        ignored = self._folder_chain_ids(dest_parent_path, folder_id)
+                        approval = self.prepare(item, defer_destination=True, ignore_operation_ids=ignored)
+                        approval.pop('remote', None)
+                        approval['folder_operation'] = folder_id
+                        self.store.record(item, 'waiting_folder', approval,
+                            f'Aprovado. Aguardando confirmação da pasta {dest_parent_path} no Drive.')
+                        continue
+                    payload = self.prepare(item)
+                    if folder and payload['destination_parent'] != folder['payload'].get('drive_id'):
+                        raise ValueError('A pasta de destino no Drive difere da criação aprovada.')
                 if self.cancelled():
                     cancelled_now = True
                     break
@@ -615,7 +686,16 @@ class ContextEngine:
                 break
             except Exception as exc:
                 op = self.store.operation(item.operation_id)
-                state = op['state'] if op and op['state'] in ACTIVE else 'blocked'
+                keep_waiting_folder = bool(
+                    waiting_folder
+                    and op and op['state'] == 'waiting_folder'
+                    and _is_transient_read_error(exc)
+                )
+                state = (
+                    op['state']
+                    if op and op['state'] in ACTIVE and (op['state'] != 'waiting_folder' or keep_waiting_folder)
+                    else 'blocked'
+                )
                 payload = op['payload'] if op else {}
                 self.store.record(item, state, payload, str(exc))
                 errors.append(f'{item.file_name}: {exc}')
@@ -637,8 +717,17 @@ class ContextEngine:
                 continue
             try:
                 op = self.store.operation(item.operation_id)
-                if not op or op['state'] not in ('applying', 'uncertain'):
+                if not op or op['state'] not in ('applying', 'uncertain', 'waiting_folder'):
                     raise ValueError('Somente tentativas incertas sem efeito comprovado podem ser liberadas.')
+                if op['state'] == 'waiting_folder':
+                    # Nenhuma escrita local ou remota foi iniciada enquanto aguardava a pasta.
+                    self.store.record(
+                        item, 'pending', {},
+                        'Espera pela pasta cancelada antes da execução; nenhuma alteração foi feita.',
+                        reset=True,
+                    )
+                    released += 1
+                    continue
                 p = op['payload']
                 if p.get('missing_journal'):
                     raise ValueError('Diário de execução ausente: confira na instalação de origem. Não liberar repetição.')
