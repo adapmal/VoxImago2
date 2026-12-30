@@ -175,10 +175,10 @@ class MainBar(QFrame):
         self.action_raw_tag_sync.setToolTip(
             "Encontra duplas/grupos entre arquivos RAW e suas cópias (JPG/PNG/HEIC) e soma as tags nos dois sentidos.")
         self.action_deduplicate_hash = QAction("🧹 Deduplicar Fotos por Hash", self)
-        self.action_shortcut_migration = QAction("Incorporar Meu Drive mantendo atalhos", self)
+        self.action_shortcut_migration = QAction("Incorporar pasta (Meu Drive / outro Drive comp.)", self)
         self.action_source_folder_cleanup = QAction("🧹 Revisar e limpar pastas de origem (atalhos)", self)
         self.action_source_folder_cleanup.setToolTip(
-            "Etapa separada: revisa pastas do Meu Drive que só contêm atalhos verificados e envia atalhos e pastas vazias à Lixeira."
+            "Etapa separada: revisa pastas de origem (Meu Drive ou outro Drive compartilhado) que só contêm atalhos verificados e envia atalhos e pastas vazias à Lixeira."
         )
         self.action_name_disambiguation = QAction("Desambiguar nomes de arquivos no Drive", self)
         self.action_shortcut_audit = QAction("🧹 Pente-fino de atalhos no Drive", self)

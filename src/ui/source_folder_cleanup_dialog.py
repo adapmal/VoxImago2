@@ -59,7 +59,9 @@ class SourceFolderCleanupDialog(QDialog):
 
         warning = QLabel(
             '<b>Atenção:</b> esta etapa é separada da incorporação e <b>abandona deliberadamente a organização '
-            'antiga no Meu Drive</b> que os atalhos estavam preservando. Os arquivos reais no Banco de Imagens '
+            'antiga na origem (Meu Drive ou outro Drive compartilhado, exceto Banco de Imagens e _TestesBanco)</b> '
+            'que os atalhos estavam preservando. A raiz do Drive inteiro nunca é aceita nem removida. '
+            'Os arquivos reais no Banco de Imagens '
             '<b>não</b> são modificados nem excluídos (excluir um atalho não exclui o destino). '
             'A análise percorre todas as subpastas sem seguir atalhos; pastas com qualquer arquivo real, '
             'atalho com descrição/tags próprias, erro de leitura, falta de permissão (canTrash) ou incorporação incerta ficam bloqueadas. '
@@ -72,9 +74,9 @@ class SourceFolderCleanupDialog(QDialog):
         form = QFormLayout()
         self.migration_combo = QComboBox()
         self.source = QLineEdit()
-        self.source.setPlaceholderText('https://drive.google.com/drive/folders/... ou ID da pasta no Meu Drive')
+        self.source.setPlaceholderText('Link ou ID da pasta no Meu Drive ou em outro Drive compartilhado')
         form.addRow('Incorporação vinculada (recomendado):', self.migration_combo)
-        form.addRow('Pasta de origem — Meu Drive:', self.source)
+        form.addRow('Pasta de origem (Meu Drive ou outro Drive comp.):', self.source)
         layout.addLayout(form)
 
         self.include_external = QCheckBox(
@@ -134,7 +136,7 @@ class SourceFolderCleanupDialog(QDialog):
         layout.addLayout(selection_row)
 
         self.confirm_abandon = QCheckBox(
-            'Confirmo que desejo abandonar a organização antiga destas pastas no Meu Drive e '
+            'Confirmo que desejo abandonar a organização antiga destas pastas de origem e '
             'enviar somente os atalhos verificados e as pastas esvaziadas para a Lixeira do Google Drive.'
         )
         layout.addWidget(self.confirm_abandon)
@@ -441,7 +443,7 @@ class SourceFolderCleanupDialog(QDialog):
 
     def _analyze(self):
         if not self.source.text().strip():
-            QMessageBox.warning(self, 'Pasta necessária', 'Informe o link ou ID da pasta de origem no Meu Drive.')
+            QMessageBox.warning(self, 'Pasta necessária', 'Informe o link ou ID da pasta de origem.')
             return
         self._start(
             source=self.source.text().strip(),

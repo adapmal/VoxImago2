@@ -61,7 +61,7 @@ class CleanupDrive:
         self.photo('photo', 'foto.jpg', 'source', md5='a' * 32)
         self.photo('child', 'outra.jpg', 'nested', md5='b' * 32)
 
-    def folder(self, fid, name, parent, drive, *, can_trash=True, can_add=True):
+    def folder(self, fid, name, parent, drive, *, can_trash=True, can_add=True, can_list=True):
         self.items[fid] = {
             'id': fid,
             'name': name,
@@ -70,16 +70,33 @@ class CleanupDrive:
             'driveId': drive,
             'trashed': False,
             'version': '1',
-            'capabilities': {'canAddChildren': can_add, 'canTrash': can_trash},
+            'capabilities': {
+                'canAddChildren': can_add,
+                'canTrash': can_trash,
+                'canListChildren': can_list,
+            },
         }
 
     def photo(self, fid, name, parent, md5='a' * 32, *, mime='image/jpeg', can_trash=True):
+        drive_id = self.items[parent].get('driveId')
+        if drive_id is None:
+            caps = {
+                'canMoveItemIntoTeamDrive': True,
+                'canEdit': True,
+                'canTrash': can_trash,
+            }
+        else:
+            caps = {
+                'canMoveItemOutOfDrive': True,
+                'canEdit': True,
+                'canTrash': can_trash,
+            }
         self.items[fid] = {
             'id': fid,
             'name': name,
             'mimeType': mime,
             'parents': [parent],
-            'driveId': self.items[parent].get('driveId'),
+            'driveId': drive_id,
             'trashed': False,
             'version': '1',
             'size': '100',
@@ -87,11 +104,7 @@ class CleanupDrive:
             'sha256Checksum': md5 * 2,
             'description': 'tags origem',
             'createdTime': '2020-01-01T00:00:00Z',
-            'capabilities': {
-                'canMoveItemIntoTeamDrive': True,
-                'canEdit': True,
-                'canTrash': can_trash,
-            },
+            'capabilities': caps,
         }
 
     def shortcut(self, fid, name, parent, target_id, *, marker=None, can_trash=True):
@@ -525,12 +538,19 @@ class SourceFolderCleanupTests(unittest.TestCase):
         self.assertEqual([], cleanup_res[0]['errors'])
 
     def test_guards_my_drive_root_shared_drive_readonly_and_sandbox(self):
+        self.drive.folder('other_drive', 'BancoImagens_Apoio', None, 'other_drive')
+        self.drive.folder('archive_sub', 'SubArquivo', 'archive', 'archive')
+
         with self.assertRaisesRegex(ValueError, 'raiz'):
             self.cleanup.scan('myroot')
         with self.assertRaisesRegex(ValueError, 'raiz'):
             self.cleanup.scan('root')
-        with self.assertRaisesRegex(ValueError, 'Meu Drive'):
+        with self.assertRaisesRegex(ValueError, 'raiz'):
+            self.cleanup.scan('other_drive')
+        with self.assertRaisesRegex(ValueError, 'Banco de Imagens'):
             self.cleanup.scan('destination')
+        with self.assertRaisesRegex(ValueError, 'Banco de Imagens'):
+            self.cleanup.scan('archive_sub')
 
         self.migrate_all()
         plan = self.cleanup.scan('source')
@@ -676,6 +696,211 @@ class SourceFolderCleanupTests(unittest.TestCase):
         self.assertFalse(nested_sc['trashed'])
         self.assertFalse(self.drive.items['nested']['trashed'])
         self.assertFalse(self.drive.items['source']['trashed'])
+
+    def test_other_shared_drive_origin_scan_and_bottom_up_cleanup(self):
+        self.drive.folder('other_drive', 'BancoImagens_Apoio', None, 'other_drive')
+        self.drive.folder('sd_movendo', 'Movendo', 'other_drive', 'other_drive')
+        self.drive.folder('sd_sub', 'Evento', 'sd_movendo', 'other_drive')
+        self.drive.photo('sd_p1', 'um.jpg', 'sd_movendo', md5='c' * 32)
+        self.drive.photo('sd_p2', 'dois.jpg', 'sd_sub', md5='d' * 32)
+
+        mig = self.migration.scan('sd_movendo', 'destination', create_shortcuts=True)
+        mres = self.migration.execute(mig['id'], ['sd_p1', 'sd_p2'])
+        self.assertEqual([], mres['errors'])
+        self.drive.writes.clear()
+        self.drive.reads.clear()
+
+        plan = self.cleanup.scan('sd_movendo', migration_job_id=mig['id'])
+        self.assertEqual('other_drive', plan['source_drive'])
+        self.assertEqual(2, plan['summary']['eligible_folders'])
+        self.assertEqual(0, plan['summary']['blocked_folders'])
+        self.assertEqual(2, plan['summary']['eligible_shortcuts'])
+
+        # Verifica que todas as listagens na origem usaram driveId='other_drive'
+        scan_lists = [
+            r for r in self.drive.reads
+            if r[0] == 'list' and ("'sd_movendo' in parents" in r[1] or "'sd_sub' in parents" in r[1])
+        ]
+        self.assertTrue(scan_lists)
+        self.assertTrue(all(r[2] == 'other_drive' for r in scan_lists))
+
+        self.drive.reads.clear()
+        res = self.cleanup.execute(plan['id'], ['sd_movendo', 'sd_sub'])
+        self.assertEqual([], res['errors'])
+        self.assertEqual(2, res['shortcuts_trashed'])
+        self.assertEqual(2, res['folders_trashed'])
+        self.assertTrue(self.drive.items['sd_sub']['trashed'])
+        self.assertTrue(self.drive.items['sd_movendo']['trashed'])
+        self.assertFalse(self.drive.items['other_drive']['trashed'])
+        self.assertFalse(self.drive.items['sd_p1']['trashed'])
+        self.assertFalse(self.drive.items['sd_p2']['trashed'])
+
+        exec_lists = [
+            r for r in self.drive.reads
+            if r[0] == 'list' and ("'sd_movendo' in parents" in r[1] or "'sd_sub' in parents" in r[1])
+        ]
+        self.assertTrue(exec_lists)
+        self.assertTrue(all(r[2] == 'other_drive' for r in exec_lists))
+
+        # Ordem de baixo para cima: sd_sub antes de sd_movendo
+        trashed_folders = [w[1] for w in self.drive.writes if w[0] == 'trash' and w[2] == FOLDER_MIME]
+        self.assertEqual(['sd_sub', 'sd_movendo'], trashed_folders)
+
+    def test_other_shared_drive_cleanup_blocks_no_can_trash_and_live_drive_change(self):
+        self.drive.folder('other_drive', 'BancoImagens_Apoio', None, 'other_drive')
+        self.drive.folder('sd_movendo', 'Movendo', 'other_drive', 'other_drive')
+        self.drive.folder('sd_sub', 'Evento', 'sd_movendo', 'other_drive', can_trash=False)
+        self.drive.photo('sd_p1', 'um.jpg', 'sd_sub', md5='e' * 32)
+
+        mig = self.migration.scan('sd_movendo', 'destination', create_shortcuts=True)
+        self.migration.execute(mig['id'], ['sd_p1'])
+
+        plan_blocked = self.cleanup.scan('sd_movendo')
+        by_id = {f['id']: f for f in plan_blocked['folders']}
+        self.assertFalse(by_id['sd_sub']['eligible'])
+        self.assertIn('Administrador ou Gerenciador de conteúdo', by_id['sd_sub']['error'])
+        self.assertFalse(by_id['sd_movendo']['eligible'])
+
+        # Libera canTrash, faz nova prévia e depois simula mudança de driveId antes de executar
+        self.drive.items['sd_sub']['capabilities']['canTrash'] = True
+        plan_ok = self.cleanup.scan('sd_movendo')
+        self.assertTrue(all(f['eligible'] for f in plan_ok['folders']))
+        self.drive.writes.clear()
+        self.drive.items['sd_sub']['driveId'] = 'another_drive'
+        res = self.cleanup.execute(plan_ok['id'], ['sd_movendo', 'sd_sub'])
+        self.assertTrue(res['errors'])
+        self.assertIn('mudou de Drive', res['errors'][0])
+        self.assertEqual([], self.drive.writes)
+        self.assertFalse(self.drive.items['sd_sub']['trashed'])
+
+    def test_folder_with_can_list_children_false_blocked_in_scan_and_live_before_trash(self):
+        self.drive.folder('other_drive', 'BancoImagens_Apoio', None, 'other_drive')
+        self.drive.folder('sd_movendo', 'Movendo', 'other_drive', 'other_drive', can_list=True, can_trash=True)
+        self.drive.folder('sd_hidden', 'AcessoLimitado', 'sd_movendo', 'other_drive', can_list=False, can_trash=True)
+        self.drive.photo('sd_secret', 'nao_visivel.jpg', 'sd_hidden', md5='9' * 32)
+
+        # Mesmo que files.list devolva vazio para a pasta sem visibilidade, scan deve bloquear a pasta e seu pai
+        real_list = self.drive.list
+
+        def empty_for_hidden(q, **kwargs):
+            if "'sd_hidden' in parents" in q:
+                return Request(lambda _: {'files': [], 'incompleteSearch': False})
+            return real_list(q, **kwargs)
+
+        with patch.object(self.drive, 'list', side_effect=empty_for_hidden):
+            plan_blocked = self.cleanup.scan('sd_movendo')
+        by_id = {f['id']: f for f in plan_blocked['folders']}
+        self.assertFalse(by_id['sd_hidden']['eligible'])
+        self.assertIn('canListChildren', by_id['sd_hidden']['error'])
+        self.assertFalse(by_id['sd_movendo']['eligible'])
+
+        # Caso B: pasta elegivel na previa perde canListChildren antes da execucao -> bloqueada ao vivo sem ir a Lixeira
+        self.drive.folder('sd_empty', 'VaziaAntes', 'sd_movendo', 'other_drive', can_list=True, can_trash=True)
+        plan_ok = self.cleanup.scan('sd_empty')
+        self.assertTrue(plan_ok['folders'][0]['eligible'])
+        self.drive.items['sd_empty']['capabilities']['canListChildren'] = False
+        self.drive.writes.clear()
+        res = self.cleanup.execute(plan_ok['id'], ['sd_empty'])
+        self.assertTrue(res['errors'])
+        self.assertIn('canListChildren', res['errors'][0])
+        self.assertEqual([], self.drive.writes)
+        self.assertFalse(self.drive.items['sd_empty']['trashed'])
+
+    def test_missing_or_changed_archive_drive_config_blocks_cleanup_scan_and_resume(self):
+        class PartialCfg(CleanupConfig):
+            def __init__(self, bank='bank', archive=None):
+                self._bank = bank
+                self._archive = archive
+
+            def get(self, key, default=None):
+                return {'production_drive_id': self._bank, 'sandbox_drive_id': self._archive}.get(key, default)
+
+        # Sem sandbox_drive_id configurado, SourceFolderCleanup nao pode iniciar (protege _TestesBanco)
+        with self.assertRaisesRegex(ValueError, '_TestesBanco'):
+            SourceFolderCleanup(self.drive, self.db, PartialCfg(bank='bank', archive=None))
+
+        # Com sandbox_drive_id igual ao production_drive_id tambem bloqueia
+        with self.assertRaisesRegex(ValueError, '_TestesBanco'):
+            SourceFolderCleanup(self.drive, self.db, PartialCfg(bank='bank', archive='bank'))
+
+        # Retomar revisao salva apos alteracao de sandbox_drive_id tambem bloqueia
+        self.drive.folder('other_drive', 'BancoImagens_Apoio', None, 'other_drive')
+        self.drive.folder('sd_empty', 'Vazia', 'other_drive', 'other_drive')
+        plan = self.cleanup.scan('sd_empty')
+        changed_cleanup = SourceFolderCleanup(self.drive, self.db, PartialCfg(bank='bank', archive='archive_changed'))
+        with self.assertRaisesRegex(ValueError, '_TestesBanco'):
+            changed_cleanup.execute(plan['id'], ['sd_empty'])
+        self.assertEqual([], self.drive.writes)
+        self.assertFalse(self.drive.items['sd_empty']['trashed'])
+
+    def test_subfolder_moved_outside_approved_origin_between_shortcuts_blocks_second_trash(self):
+        self.drive.folder('other_drive', 'BancoImagens_Apoio', None, 'other_drive')
+        self.drive.folder('sd_movendo', 'Selecionada', 'other_drive', 'other_drive')
+        self.drive.folder('sd_outside', 'ForaDaSelecao', 'other_drive', 'other_drive')
+        self.drive.folder('sd_eventos', 'Eventos', 'sd_movendo', 'other_drive')
+        self.drive.photo('sd_p1', 'a_primeira.jpg', 'sd_eventos', md5='1' * 32)
+        self.drive.photo('sd_p2', 'b_segunda.jpg', 'sd_eventos', md5='2' * 32)
+
+        mig = self.migration.scan('sd_movendo', 'destination', create_shortcuts=True)
+        mres = self.migration.execute(mig['id'], ['sd_p1', 'sd_p2'])
+        self.assertEqual([], mres['errors'])
+        self.drive.writes.clear()
+
+        plan = self.cleanup.scan('sd_movendo', migration_job_id=mig['id'])
+        self.assertEqual(2, plan['summary']['eligible_shortcuts'])
+
+        # Durante o envio do primeiro atalho a Lixeira, outro usuario move Eventos para fora de Selecionada
+        moved = {'done': False}
+
+        def move_eventos_on_first_trash(fileId, item):
+            if item.get('mimeType') == SHORTCUT and not moved['done']:
+                moved['done'] = True
+                self.drive.items['sd_eventos']['parents'] = ['sd_outside']
+
+        self.drive.before_trash_hook = move_eventos_on_first_trash
+        try:
+            res = self.cleanup.execute(plan['id'], ['sd_movendo', 'sd_eventos'])
+        finally:
+            self.drive.before_trash_hook = None
+
+        self.assertTrue(moved['done'])
+        self.assertEqual(1, res['shortcuts_trashed'])
+        self.assertEqual(0, res['folders_trashed'])
+        self.assertTrue(res['errors'])
+        self.assertIn('mudou de local', res['errors'][0])
+
+        # Segundo atalho, subpasta, pasta raiz e originais no Banco permanecem ativos
+        scs = [v for v in self.drive.items.values() if v.get('mimeType') == SHORTCUT]
+        self.assertEqual(1, sum(bool(s['trashed']) for s in scs))
+        self.assertEqual(1, sum(not s['trashed'] for s in scs))
+        self.assertFalse(self.drive.items['sd_eventos']['trashed'])
+        self.assertFalse(self.drive.items['sd_movendo']['trashed'])
+        self.assertFalse(self.drive.items['sd_p1']['trashed'])
+        self.assertFalse(self.drive.items['sd_p2']['trashed'])
+
+    def test_legacy_shared_drive_plan_without_archive_drive_requires_reanalysis(self):
+        import json
+
+        self.drive.folder('other_drive', 'BancoImagens_Apoio', None, 'other_drive')
+        self.drive.folder('sd_empty', 'Vazia', 'other_drive', 'other_drive')
+        plan = self.cleanup.scan('sd_empty')
+
+        # Simula revisao antiga salva no diario sem o campo archive_drive
+        journal = MigrationJournal(self.db)
+        try:
+            row = journal.conn.execute('SELECT plan FROM cleanup_jobs WHERE id=?', (plan['id'],)).fetchone()
+            header = json.loads(row[0])
+            header.pop('archive_drive', None)
+            with journal.conn:
+                journal.conn.execute('UPDATE cleanup_jobs SET plan=? WHERE id=?', (json.dumps(header), plan['id']))
+        finally:
+            journal.close()
+
+        self.drive.writes.clear()
+        with self.assertRaisesRegex(ValueError, '_TestesBanco.*nova análise'):
+            self.cleanup.execute(plan['id'], ['sd_empty'])
+        self.assertEqual([], self.drive.writes)
+        self.assertFalse(self.drive.items['sd_empty']['trashed'])
 
 
 class SourceFolderCleanupDialogTests(unittest.TestCase):

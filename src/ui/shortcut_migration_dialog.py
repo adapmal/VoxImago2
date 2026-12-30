@@ -1,4 +1,4 @@
-"""Importação de Meu Drive preservando sua organização por atalhos."""
+"""Importação de pastas do Meu Drive ou de outro Drive compartilhado preservando a organização por atalhos."""
 from datetime import datetime
 from pathlib import Path
 
@@ -27,12 +27,14 @@ class ShortcutMigrationDialog(QDialog):
         self.page = 0
         self.worker = self.thread = None
         self.busy = self.maintenance = False
-        self.setWindowTitle('Incorporar Meu Drive ao Banco de Imagens')
+        self.setWindowTitle('Incorporar pasta ao Banco de Imagens')
         self.resize(1140, 760)
         layout = QVBoxLayout(self)
         note = QLabel(
-            'Informe links ou IDs de pastas. A origem deve estar no Meu Drive de um usuário '
-            'e acessível à conta conectada. As pastas originais permanecem; atalhos existentes '
+            'Informe links ou IDs de pastas. A origem pode estar no Meu Drive de um usuário ou em '
+            'outro Drive compartilhado (exceto Banco de Imagens e _TestesBanco — escolha sempre uma '
+            'pasta, nunca a raiz inteira do Drive; para mover de outro Drive compartilhado é preciso '
+            'ser Administrador na origem). As pastas originais permanecem; atalhos existentes '
             'são ignorados, inclusive atalhos para pastas. Nenhuma mídia será baixada. '
             'A análise lê os metadados de todo o Banco de Imagens para comparar MD5 + tamanho '
             '(e SHA-256 quando disponível).')
@@ -41,9 +43,9 @@ class ShortcutMigrationDialog(QDialog):
         form = QFormLayout()
         self.source = QLineEdit()
         self.destination = QLineEdit()
-        self.source.setPlaceholderText('https://drive.google.com/drive/folders/...')
+        self.source.setPlaceholderText('Link ou ID de pasta no Meu Drive ou em outro Drive compartilhado')
         self.destination.setPlaceholderText('Link ou ID de pasta no Banco de Imagens (sugestão: ANO/Organizar)')
-        form.addRow('Pasta de origem — Meu Drive:', self.source)
+        form.addRow('Pasta de origem (Meu Drive ou outro Drive comp.):', self.source)
         form.addRow('Pasta de destino — Banco de Imagens:', self.destination)
         layout.addLayout(form)
         self.create_shortcuts = QCheckBox(
@@ -203,13 +205,24 @@ class ShortcutMigrationDialog(QDialog):
                 parts.append(f'{san_i:,} arquivo(s)')
             san_note = f' | Nome ajustado para Windows no destino: {", ".join(parts)}.'
         mode_note = ' | Modo: com atalhos na origem.' if plan_shortcuts else ' | Modo: SEM atalhos na origem.'
+        inc_folders = plan.get('incomplete_folders') or []
+        inc_note = (
+            f' | ATENÇÃO: {len(inc_folders):,} subpasta(s) com listagem restrita (ramo incompleto).'
+            if inc_folders else ''
+        )
         extra = (
             f' | {errors:,} com falha/revisão (desmarcados — use "Marcar elegíveis" ou marque na tabela para retomar).'
             if errors else ' Revisão e progresso salvos localmente.'
         )
         self.status.setText(f'{len(plan["items"]):,} arquivos; {counts["import"]:,} para incorporar; '
                             f'{counts["duplicate"]:,} duplicatas; {plan["skipped_shortcuts"]:,} atalhos ignorados.'
-                            + mode_note + san_note + extra)
+                            + mode_note + san_note + inc_note + extra)
+        if inc_folders:
+            sample = '\n'.join('• ' + ' / '.join(f.get('parts') or [f.get('name', '')]) for f in inc_folders[:10])
+            self.details.setPlainText(
+                'Atenção: uma ou mais subpastas não confirmaram permissão de listagem (canListChildren != True) '
+                'e não foram percorridas (ramo incompleto):\n' + sample
+            )
 
     def _render(self):
         rows = self.plan['items'] if self.plan else []
@@ -389,7 +402,8 @@ class ShortcutMigrationDialog(QDialog):
         if 'items' in result:
             self._set_plan(result)
             self._histories(select_job=result['id'])
-            self.details.setPlainText('Análise salva. Confira a seleção e o acesso dos usuários antes de executar.')
+            if not result.get('incomplete_folders'):
+                self.details.setPlainText('Análise salva. Confira a seleção e o acesso dos usuários antes de executar.')
         elif result.get('cancelled') and 'completed' not in result:
             self._histories()
             self.status.setText('Análise cancelada.')

@@ -1,8 +1,10 @@
 """Revisão e limpeza segura (via Lixeira) de pastas de origem que só contêm atalhos.
 
 Esta operação é sempre separada da incorporação: ela abandona deliberadamente a
-organização antiga no Meu Drive que os atalhos preservavam. Por isso:
+organização antiga na origem (Meu Drive ou outro Drive compartilhado, exceto
+Banco de Imagens e _TestesBanco) que os atalhos preservavam. Por isso:
 - exige análise somente leitura prévia, sem seguir atalhos;
+- nunca atua na raiz de Meu Drive nem na raiz de um Drive compartilhado;
 - classifica cada pasta como elegível ou bloqueada;
 - aceita por padrão apenas atalhos criados pela incorporação com alvo confirmado
   no Banco de Imagens;
@@ -67,8 +69,9 @@ class SourceFolderCleanup:
         self.cancelled = cancelled
         self.progress = progress
         self.bank = cfg.get('production_drive_id')
-        if not self.bank:
-            raise ValueError('Configure o ID do Banco de Imagens antes de revisar pastas de origem.')
+        self.archive_drive = cfg.get('sandbox_drive_id')
+        if not self.bank or not self.archive_drive or self.bank == self.archive_drive:
+            raise ValueError('Configure os Drives distintos Banco de Imagens e _TestesBanco antes de revisar pastas de origem.')
         self.api = MigrationAPI(
             private_service(service),
             self.bank,
@@ -91,18 +94,35 @@ class SourceFolderCleanup:
         )
         return bool(own_root.get('id') and own_root['id'] == folder['id'])
 
+    def _is_protected_drive(self, drive_id: str | None) -> bool:
+        if not drive_id:
+            return False
+        return drive_id == self.bank or (bool(self.archive_drive) and drive_id == self.archive_drive)
+
+    @staticmethod
+    def _source_drive_for(plan: dict) -> str | None:
+        if 'source_drive' in plan:
+            return plan['source_drive']
+        return (plan.get('source') or {}).get('driveId')
+
     def _resolve_source_folder(self, raw_source: str) -> dict:
         fid = folder_id(raw_source, 'Pasta de origem')
         item = self.api.get(fid)
         if item.get('trashed') or item.get('mimeType') != FOLDER_MIME:
             raise ValueError('A origem informada não é uma pasta ativa: ' + fid)
-        if item.get('driveId') is not None:
+        source_drive = item.get('driveId')
+        if self._is_protected_drive(source_drive):
             raise ValueError(
-                'A limpeza só pode atuar em pastas do Meu Drive, nunca em Drives compartilhados: '
+                'A limpeza não pode atuar no Banco de Imagens nem em _TestesBanco: '
                 + item.get('name', fid)
             )
-        if self._is_own_my_drive_root(item):
-            raise ValueError('Escolha uma pasta específica dentro de Meu Drive, nunca a raiz inteira.')
+        if source_drive is None:
+            if self._is_own_my_drive_root(item):
+                raise ValueError('Escolha uma pasta específica dentro de Meu Drive, nunca a raiz inteira.')
+        elif item['id'] == source_drive or not item.get('parents'):
+            raise ValueError(
+                'Escolha uma pasta específica dentro do Drive compartilhado de origem, nunca a raiz do Drive inteiro.'
+            )
         return item
 
     def scan(
@@ -115,6 +135,7 @@ class SourceFolderCleanup:
         """Percorre a árvore da origem sem seguir atalhos e gera uma prévia durável."""
         self.check_cancelled()
         source_meta = self._resolve_source_folder(source)
+        source_drive = source_meta.get('driveId')
         linked_job_id = (migration_job_id or '').strip()
 
         if linked_job_id:
@@ -126,6 +147,9 @@ class SourceFolderCleanup:
             linked_folder_ids = {f['meta']['id'] for f in linked_plan.get('folders', [])}
             if source_meta['id'] not in linked_folder_ids:
                 raise ValueError('A pasta informada não pertence à incorporação selecionada no diário.')
+            linked_drive = linked_plan.get('source_drive', (linked_plan.get('source') or {}).get('driveId'))
+            if linked_drive != source_drive:
+                raise ValueError('A pasta informada mudou de Drive desde a incorporação selecionada.')
 
         self.progress(-1, 'Inspecionando pastas de origem (somente leitura, sem seguir atalhos)...')
         stack = [(source_meta, [source_meta['name']], 0, None)]
@@ -143,10 +167,18 @@ class SourceFolderCleanup:
             order.append(fid)
 
             direct_reasons: list[str] = []
-            if directory.get('driveId') is not None or directory.get('trashed'):
+            can_list_children = bool((directory.get('capabilities') or {}).get('canListChildren'))
+            if directory.get('driveId') != source_drive or directory.get('trashed'):
                 direct_reasons.append('Pasta mudou de Drive ou está na Lixeira durante a leitura.')
+            if source_drive is not None and (fid == source_drive or not directory.get('parents')):
+                direct_reasons.append('A raiz de um Drive compartilhado nunca pode ser limpa.')
             if len(directory.get('parents') or []) > 1:
                 direct_reasons.append('Pasta possui múltiplos pais no Drive; limpeza bloqueada.')
+            if not can_list_children:
+                direct_reasons.append(
+                    'Sem confirmação de permissão para listar o conteúdo desta pasta '
+                    '(canListChildren != True); limpeza bloqueada para não tratá-la como vazia.'
+                )
 
             node = {
                 'id': fid,
@@ -157,6 +189,7 @@ class SourceFolderCleanup:
                 'parents': list(directory.get('parents') or []),
                 'tree_parent_id': tree_parent_id,
                 'can_trash': bool((directory.get('capabilities') or {}).get('canTrash')),
+                'can_list_children': can_list_children,
                 'child_folder_ids': [],
                 'raw_shortcuts': [],
                 'real_files': [],
@@ -169,7 +202,7 @@ class SourceFolderCleanup:
                 continue
 
             try:
-                children = self.api.children_of(fid)
+                children = self.api.children_of(fid, source_drive)
             except DedupCancelled:
                 raise
             except HttpError as exc:
@@ -185,7 +218,7 @@ class SourceFolderCleanup:
                 cid = child.get('id')
                 cname = child.get('name') or cid or '(sem nome)'
                 cmime = child.get('mimeType')
-                if not cid or child.get('parents') != [fid] or child.get('driveId') is not None:
+                if not cid or child.get('parents') != [fid] or child.get('driveId') != source_drive:
                     node['unidentified_items'].append({
                         'id': cid or '',
                         'name': cname,
@@ -348,10 +381,16 @@ class SourceFolderCleanup:
             reasons = list(node['direct_reasons'])
 
             if not node['can_trash']:
-                reasons.append(
-                    'Sem permissão para enviar esta pasta à Lixeira '
-                    '(no Meu Drive, normalmente exige ser proprietário da pasta).'
-                )
+                if source_drive is None:
+                    reasons.append(
+                        'Sem permissão para enviar esta pasta à Lixeira '
+                        '(no Meu Drive, normalmente exige ser proprietário da pasta).'
+                    )
+                else:
+                    reasons.append(
+                        'Sem permissão para enviar esta pasta à Lixeira '
+                        '(em Drive compartilhado, exige permissão de Administrador ou Gerenciador de conteúdo).'
+                    )
             if node['real_files']:
                 sample = ', '.join(f['name'] for f in node['real_files'][:3])
                 extra = '…' if len(node['real_files']) > 3 else ''
@@ -420,6 +459,7 @@ class SourceFolderCleanup:
                 'tree_parent_id': node['tree_parent_id'],
                 'child_folder_ids': list(node['child_folder_ids']),
                 'can_trash': node['can_trash'],
+                'can_list_children': node['can_list_children'],
                 'direct_shortcut_count': node['direct_shortcut_count'],
                 'direct_external_shortcut_count': node['direct_external_shortcut_count'],
                 'direct_real_file_count': node['direct_real_file_count'],
@@ -439,8 +479,11 @@ class SourceFolderCleanup:
                 'id': source_meta['id'],
                 'name': source_meta.get('name', source_meta['id']),
                 'parents': list(source_meta.get('parents') or []),
+                'driveId': source_drive,
             },
+            'source_drive': source_drive,
             'bank': self.bank,
+            'archive_drive': self.archive_drive,
             'migration_job_id': linked_job_id,
             'include_external_shortcuts': bool(include_external_shortcuts),
             'folders': ordered_folders,
@@ -500,6 +543,16 @@ class SourceFolderCleanup:
                 plan = journal.load_cleanup(job)
                 if plan['bank'] != self.bank:
                     raise ValueError('O ID do Banco de Imagens configurado mudou desde a análise.')
+                source_drive = self._source_drive_for(plan)
+                if source_drive is not None and not plan.get('archive_drive'):
+                    raise ValueError(
+                        'Esta revisão antiga em Drive compartilhado não registra o ID de _TestesBanco; '
+                        'faça uma nova análise antes de executar.'
+                    )
+                if plan.get('archive_drive') and plan['archive_drive'] != self.archive_drive:
+                    raise ValueError('O ID de _TestesBanco configurado mudou desde a análise.')
+                if self._is_protected_drive(source_drive):
+                    raise ValueError('A limpeza não pode atuar no Banco de Imagens nem em _TestesBanco.')
 
                 selected_ids = set(selected_folder_ids)
                 if not selected_ids:
@@ -549,7 +602,7 @@ class SourceFolderCleanup:
                 target_folders.sort(key=lambda f: (-f['depth'], -f['position']))
 
                 # Revalida toda a cadeia de ancestrais até a origem aprovada antes de qualquer gravação
-                self._verify_ancestors_for_folders(folders_by_id, target_folders)
+                self._verify_ancestors_for_folders(folders_by_id, target_folders, source_drive)
 
                 shortcuts_by_folder: dict[str, list[dict]] = defaultdict(list)
                 for sc in plan['shortcuts']:
@@ -588,6 +641,7 @@ class SourceFolderCleanup:
         self,
         folders_by_id: dict[str, dict],
         folders: list[dict],
+        source_drive: str | None = None,
     ) -> None:
         """Revalida ao vivo todos os ancestrais (até a raiz analisada) antes de mexer em um ramo."""
         ancestor_ids: list[str] = []
@@ -610,7 +664,9 @@ class SourceFolderCleanup:
                     f'A pasta ancestral "{anc["path_str"]}" está na Lixeira; '
                     'faça uma nova análise antes de limpar.'
                 )
-            self._validate_folder_live(fresh_anc, anc, require_can_trash=False)
+            self._validate_folder_live(
+                fresh_anc, anc, source_drive, require_can_trash=False, require_can_list=False,
+            )
 
     def _clean_one_folder(
         self,
@@ -623,6 +679,7 @@ class SourceFolderCleanup:
     ) -> None:
         job = plan['id']
         fid = folder['id']
+        source_drive = self._source_drive_for(plan)
         fresh_folder = self.api.get(fid)
 
         # 1. Reconciliação caso a pasta já tenha ido à Lixeira em tentativa interrompida
@@ -646,11 +703,11 @@ class SourceFolderCleanup:
                 f'Pasta "{folder["name"]}" já foi enviada à Lixeira por ação externa; faça uma nova análise.'
             )
 
-        self._verify_ancestors_for_folders(folders_by_id, [folder])
-        self._validate_folder_live(fresh_folder, folder)
+        self._verify_ancestors_for_folders(folders_by_id, [folder], source_drive)
+        self._validate_folder_live(fresh_folder, folder, source_drive)
 
         # 2. Antes de mexer nos atalhos, confirma ao vivo que não surgiu nenhum arquivo real ou subpasta inesperada
-        live_children = self.api.children_of(fid)
+        live_children = self.api.children_of(fid, source_drive)
         planned_sc_ids = {sc['id'] for sc in folder_shortcuts}
         unexpected = [c for c in live_children if c.get('id') not in planned_sc_ids]
         if unexpected:
@@ -661,29 +718,30 @@ class SourceFolderCleanup:
                 f'na prévia ({sample}{extra}). Nenhuma alteração feita nesta pasta.'
             )
 
-        # 3. Envia cada atalho verificado à Lixeira por ID, confirmando o alvo no Banco antes
+        # 3. Envia cada atalho verificado à Lixeira por ID, confirmando o alvo no Banco
+        #    e revalidando a pasta e seus ancestrais imediatamente antes de cada envio
         for sc in folder_shortcuts:
             if sc.get('state') == 'completed':
                 continue
             self.check_cancelled()
-            self._trash_one_shortcut(journal, plan, folder, sc, result)
+            self._trash_one_shortcut(journal, plan, folders_by_id, folder, sc, result)
 
         # 4. Vincula o estado/ETag da pasta ANTES da listagem de vazio e confirma que não mudou após listar.
         #    A gravação usa o próprio snapshot anterior (If-Match), nunca um ETag mais novo obtido depois.
         self.check_cancelled()
-        self._verify_ancestors_for_folders(folders_by_id, [folder])
+        self._verify_ancestors_for_folders(folders_by_id, [folder], source_drive)
         snapshot_folder = self.api.get(fid)
         if snapshot_folder.get('trashed'):
             raise ValueError(
                 f'Pasta "{folder["name"]}" mudou para a Lixeira externamente durante a limpeza.'
             )
-        self._validate_folder_live(snapshot_folder, folder)
+        self._validate_folder_live(snapshot_folder, folder, source_drive)
         if not snapshot_folder.get('version') and not snapshot_folder.get('_etag'):
             raise ValueError(
                 f'Não foi possível obter versão/ETag da pasta "{folder["name"]}" antes da conferência de vazio.'
             )
 
-        remaining = self.api.children_of(fid)
+        remaining = self.api.children_of(fid, source_drive)
         if remaining:
             sample = ', '.join(x.get('name', x.get('id', '')) for x in remaining[:3])
             extra = '…' if len(remaining) > 3 else ''
@@ -697,7 +755,7 @@ class SourceFolderCleanup:
             raise ValueError(
                 f'Pasta "{folder["name"]}" mudou para a Lixeira externamente durante a limpeza.'
             )
-        self._validate_folder_live(verify_folder, folder)
+        self._validate_folder_live(verify_folder, folder, source_drive)
         if (
             verify_folder.get('version') != snapshot_folder.get('version')
             or verify_folder.get('_etag') != snapshot_folder.get('_etag')
@@ -729,13 +787,19 @@ class SourceFolderCleanup:
         self,
         fresh_folder: dict,
         planned_folder: dict,
+        source_drive: str | None = None,
         *,
         require_can_trash: bool = True,
+        require_can_list: bool = True,
     ) -> None:
         if fresh_folder.get('mimeType') != FOLDER_MIME:
             raise ValueError(f'Item "{planned_folder["name"]}" não é mais uma pasta.')
-        if fresh_folder.get('driveId') is not None:
-            raise ValueError(f'Pasta "{planned_folder["name"]}" foi movida para um Drive compartilhado.')
+        if self._is_protected_drive(source_drive) or self._is_protected_drive(fresh_folder.get('driveId')):
+            raise ValueError('A limpeza não pode atuar no Banco de Imagens nem em _TestesBanco.')
+        if fresh_folder.get('driveId') != source_drive:
+            raise ValueError(
+                f'Pasta "{planned_folder["name"]}" mudou de Drive desde a análise; faça uma nova análise.'
+            )
         if fresh_folder.get('name') != planned_folder['name']:
             raise ValueError(
                 f'Pasta "{planned_folder["name"]}" foi renomeada desde a análise; faça uma nova análise.'
@@ -744,8 +808,16 @@ class SourceFolderCleanup:
             raise ValueError(
                 f'Pasta "{planned_folder["name"]}" mudou de local desde a análise; faça uma nova análise.'
             )
-        if self._is_own_my_drive_root(fresh_folder):
-            raise ValueError('A raiz de Meu Drive nunca pode ser enviada à Lixeira.')
+        if source_drive is None:
+            if self._is_own_my_drive_root(fresh_folder):
+                raise ValueError('A raiz de Meu Drive nunca pode ser enviada à Lixeira.')
+        elif fresh_folder.get('id') == source_drive or not fresh_folder.get('parents'):
+            raise ValueError('A raiz de um Drive compartilhado nunca pode ser enviada à Lixeira.')
+        if require_can_list and not (fresh_folder.get('capabilities') or {}).get('canListChildren'):
+            raise ValueError(
+                f'Sem confirmação de visibilidade do conteúdo da pasta "{planned_folder["name"]}" '
+                '(canListChildren != True); pasta preservada.'
+            )
         if require_can_trash and not (fresh_folder.get('capabilities') or {}).get('canTrash'):
             raise ValueError(
                 f'Sem permissão para enviar a pasta "{planned_folder["name"]}" à Lixeira (canTrash = False).'
@@ -755,6 +827,7 @@ class SourceFolderCleanup:
         self,
         journal: MigrationJournal,
         plan: dict,
+        folders_by_id: dict[str, dict],
         folder: dict,
         sc: dict,
         result: dict,
@@ -762,6 +835,7 @@ class SourceFolderCleanup:
         job = plan['id']
         sc_id = sc['id']
         fid = folder['id']
+        source_drive = self._source_drive_for(plan)
         fresh_sc = self.api.get(sc_id)
 
         if fresh_sc.get('trashed'):
@@ -775,8 +849,8 @@ class SourceFolderCleanup:
 
         if fresh_sc.get('mimeType') != SHORTCUT:
             raise ValueError(f'Item "{sc["name"]}" deixou de ser um atalho.')
-        if fresh_sc.get('driveId') is not None or fresh_sc.get('parents') != [fid]:
-            raise ValueError(f'Atalho "{sc["name"]}" mudou de pasta desde a análise.')
+        if fresh_sc.get('driveId') != source_drive or fresh_sc.get('parents') != [fid]:
+            raise ValueError(f'Atalho "{sc["name"]}" mudou de pasta ou Drive desde a análise.')
         if fresh_sc.get('name') != sc['name']:
             raise ValueError(f'Atalho "{sc["name"]}" foi renomeado desde a análise.')
         if (fresh_sc.get('description') or '').strip():
@@ -820,9 +894,21 @@ class SourceFolderCleanup:
                 f'SHA-256 do destino do atalho "{sc["name"]}" mudou no Banco de Imagens.'
             )
 
+        # Prepara a escrita condicional e revalida a pasta e toda a cadeia de ancestrais
+        # imediatamente antes de enviar o atalho à Lixeira.
+        request = self.api.prepare_update_request(fresh_sc, body={'trashed': True})
+        self._verify_ancestors_for_folders(folders_by_id, [folder], source_drive)
+        live_folder = self.api.get(fid)
+        if live_folder.get('trashed'):
+            raise ValueError(
+                f'Pasta "{folder["name"]}" mudou para a Lixeira externamente durante a limpeza.'
+            )
+        self._validate_folder_live(live_folder, folder, source_drive)
+        self.check_cancelled()
+
         journal.cleanup_shortcut(job, sc, 'trashing')
         try:
-            self.api.update(fresh_sc, body={'trashed': True})
+            request.execute()
         except Exception as exc:
             journal.cleanup_shortcut(job, sc, 'uncertain', f'Resposta incerta ao enviar atalho à Lixeira: {exc}')
             result['uncertain'].append(sc_id)

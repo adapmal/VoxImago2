@@ -53,16 +53,22 @@ class Drive:
         self.photo('photo', 'foto.jpg', 'source')
         self.photo('child', 'outra.jpg', 'nested', md5='b' * 32)
 
-    def folder(self, fid, name, parent, drive):
+    def folder(self, fid, name, parent, drive, *, can_list=True, can_add=True):
         self.items[fid] = dict(id=fid, name=name, mimeType=FOLDER_MIME, parents=[parent] if parent else [],
-                               driveId=drive, trashed=False, version='1', capabilities={'canAddChildren': True})
+                               driveId=drive, trashed=False, version='1',
+                               capabilities={'canAddChildren': can_add, 'canListChildren': can_list})
 
     def photo(self, fid, name, parent, md5='a' * 32):
+        drive_id = self.items[parent].get('driveId')
+        if drive_id is None:
+            caps = {'canMoveItemIntoTeamDrive': True, 'canEdit': True}
+        else:
+            caps = {'canMoveItemOutOfDrive': True, 'canEdit': True}
         self.items[fid] = dict(id=fid, name=name, mimeType='image/jpeg', parents=[parent],
-                               driveId=self.items[parent].get('driveId'), trashed=False, version='1',
+                               driveId=drive_id, trashed=False, version='1',
                                size='100', md5Checksum=md5, sha256Checksum=md5 * 2, description='tags origem',
                                createdTime='2020-01-01T00:00:00Z',
-                               capabilities={'canMoveItemIntoTeamDrive': True, 'canEdit': True})
+                               capabilities=caps)
 
     def files(self):
         return self
@@ -881,6 +887,260 @@ class MigrationTests(unittest.TestCase):
         self.assertTrue(r3['errors'])
         self.assertIn('Movimentação externa não registrada', r3['errors'][0])
 
+    def test_other_shared_drive_origin_with_shortcuts_moves_and_verifies_drive_scope(self):
+        self.drive.folder('other_drive', 'BancoImagens_Apoio', None, 'other_drive')
+        self.drive.folder('sd_movendo', 'Movendo', 'other_drive', 'other_drive')
+        self.drive.folder('sd_sub', 'Evento', 'sd_movendo', 'other_drive')
+        self.drive.photo('sd_dup', 'duplicada.jpg', 'sd_movendo', md5='c' * 32)
+        self.drive.photo('sd_new', 'nova.jpg', 'sd_sub', md5='d' * 32)
+        self.drive.photo('bank_copy', 'ja_no_banco.jpg', 'destination', md5='c' * 32)
+
+        self.drive.reads.clear()
+        plan = self.engine.scan(
+            'https://drive.google.com/open?id=sd_movendo&usp=drive_fs',
+            'destination',
+            create_shortcuts=True,
+        )
+        self.assertEqual('other_drive', plan['source_drive'])
+        self.assertEqual([], self.drive.writes)
+        by_id = {r['source']['id']: r for r in plan['items']}
+        self.assertEqual('duplicate', by_id['sd_dup']['action'])
+        self.assertEqual('import', by_id['sd_new']['action'])
+        self.assertEqual('', by_id['sd_dup']['error'])
+        self.assertEqual('', by_id['sd_new']['error'])
+
+        # Todas as listagens de pastas na origem devem usar driveId='other_drive'
+        origin_lists = [
+            r for r in self.drive.reads
+            if r[0] == 'list' and ("'sd_movendo' in parents" in r[1] or "'sd_sub' in parents" in r[1])
+        ]
+        self.assertTrue(origin_lists)
+        self.assertTrue(all(r[2] == 'other_drive' for r in origin_lists))
+
+        res = self.execute(plan)
+        self.assertEqual([], res['errors'])
+        self.assertEqual(2, res['completed'])
+        self.assertEqual(1, res['imported'])
+        self.assertEqual(1, res['duplicates'])
+        self.assertEqual('bank', self.drive.items['sd_new']['driveId'])
+        self.assertEqual('archive', self.drive.items['sd_dup']['driveId'])
+        self.assertFalse(self.drive.items['other_drive']['trashed'])
+
+        sc_by_target = {
+            s['shortcutDetails']['targetId']: s
+            for s in self.shortcuts()
+            if s.get('driveId') == 'other_drive'
+        }
+        self.assertEqual({'sd_new', 'bank_copy'}, set(sc_by_target))
+        self.assertEqual(['sd_sub'], sc_by_target['sd_new']['parents'])
+        self.assertEqual(['sd_movendo'], sc_by_target['bank_copy']['parents'])
+
+    def test_other_shared_drive_origin_without_shortcuts(self):
+        self.drive.folder('other_drive', 'BancoImagens_Apoio', None, 'other_drive')
+        self.drive.folder('sd_movendo', 'Movendo', 'other_drive', 'other_drive')
+        self.drive.photo('sd_only', 'sozinha.jpg', 'sd_movendo', md5='e' * 32)
+
+        plan = self.engine.scan('sd_movendo', 'destination', create_shortcuts=False)
+        self.assertEqual('other_drive', plan['source_drive'])
+        res = self.execute(plan)
+        self.assertEqual([], res['errors'])
+        self.assertEqual(1, res['imported'])
+        self.assertEqual('bank', self.drive.items['sd_only']['driveId'])
+        self.assertEqual([], self.shortcuts())
+
+    def test_other_shared_drive_guards_block_roots_protected_drives_and_missing_move_caps(self):
+        self.drive.folder('other_drive', 'BancoImagens_Apoio', None, 'other_drive')
+        self.drive.folder('sd_movendo', 'Movendo', 'other_drive', 'other_drive')
+        self.drive.folder('archive_sub', 'SubArquivo', 'archive', 'archive')
+        self.drive.photo('sd_locked', 'sem_perm.jpg', 'sd_movendo', md5='f' * 32)
+
+        # Raiz do outro Drive compartilhado nunca é aceita
+        with self.assertRaisesRegex(ValueError, 'raiz'):
+            self.engine.scan('other_drive', 'destination')
+
+        # Banco de Imagens e _TestesBanco nunca podem ser origem
+        with self.assertRaisesRegex(ValueError, 'Banco de Imagens'):
+            self.engine.scan('destination', 'destination')
+        with self.assertRaisesRegex(ValueError, 'Banco de Imagens'):
+            self.engine.scan('archive_sub', 'destination')
+
+        # Sem canMoveItemOutOfDrive na análise -> bloqueado sem gravar
+        self.drive.items['sd_locked']['capabilities']['canMoveItemOutOfDrive'] = False
+        p_blocked = self.engine.scan('sd_movendo', 'destination')
+        self.assertIn('Administrador', p_blocked['items'][0]['error'])
+        self.assertEqual('blocked', self.load(p_blocked)['items'][0]['state'])
+
+        # Permissão revogada depois da análise -> bloqueia na execução sem mover
+        self.drive.items['sd_locked']['capabilities']['canMoveItemOutOfDrive'] = True
+        p_ok = self.engine.scan('sd_movendo', 'destination', create_shortcuts=False)
+        self.assertEqual('', p_ok['items'][0]['error'])
+        self.drive.items['sd_locked']['capabilities']['canMoveItemOutOfTeamDrive'] = False
+        res = self.execute(p_ok)
+        self.assertTrue(res['errors'])
+        self.assertIn('Permissão de movimentação', res['errors'][0])
+        self.assertEqual('other_drive', self.drive.items['sd_locked']['driveId'])
+        self.assertEqual([], [w for w in self.drive.writes if w[0] == 'move'])
+
+    def test_shared_drive_file_with_only_can_move_item_out_of_drive_is_allowed(self):
+        self.drive.folder('other_drive', 'BancoImagens_Apoio', None, 'other_drive')
+        self.drive.folder('sd_movendo', 'Movendo', 'other_drive', 'other_drive')
+        self.drive.photo('sd_v3', 'somente_v3.jpg', 'sd_movendo', md5='1' * 32)
+        # Sem campo legado canMoveItemIntoTeamDrive e sem canMoveItemOutOfTeamDrive
+        self.drive.items['sd_v3']['capabilities'] = {'canMoveItemOutOfDrive': True, 'canEdit': True}
+
+        plan = self.engine.scan('sd_movendo', 'destination', create_shortcuts=False)
+        self.assertEqual('', plan['items'][0]['error'])
+        res = self.execute(plan)
+        self.assertEqual([], res['errors'])
+        self.assertEqual(1, res['imported'])
+        self.assertEqual('bank', self.drive.items['sd_v3']['driveId'])
+
+    def test_subfolder_moved_outside_approved_origin_mid_execution_blocks_shortcut_and_move(self):
+        self.drive.folder('other_drive', 'BancoImagens_Apoio', None, 'other_drive')
+        self.drive.folder('sd_movendo', 'Selecionada', 'other_drive', 'other_drive')
+        self.drive.folder('sd_outside', 'ForaDaSelecao', 'other_drive', 'other_drive')
+        self.drive.folder('sd_eventos', 'Eventos', 'sd_movendo', 'other_drive')
+        self.drive.photo('sd_first', 'primeira.jpg', 'sd_movendo', md5='2' * 32)
+        self.drive.photo('sd_second', 'segunda.jpg', 'sd_eventos', md5='3' * 32)
+
+        # Caso A: apos processar sd_first, outro usuario move Eventos para fora de Selecionada
+        # antes de criar o atalho de sd_second -> bloqueia antes de criar atalho e antes de mover.
+        plan = self.engine.scan('sd_movendo', 'destination', create_shortcuts=True)
+        real_update = self.drive.update
+        moved_sub = {'done': False}
+
+        def move_sub_after_first(fileId, **kwargs):
+            req = real_update(fileId, **kwargs)
+            if fileId == 'sd_first' and not moved_sub['done']:
+                def perform(r):
+                    req.headers.update(r.headers)
+                    res = req.execute()
+                    moved_sub['done'] = True
+                    self.drive.items['sd_eventos']['parents'] = ['sd_outside']
+                    return res
+                return Request(perform)
+            return req
+
+        with patch.object(self.drive, 'update', side_effect=move_sub_after_first):
+            res_a = self.execute(plan, ['sd_first', 'sd_second'])
+        self.assertTrue(moved_sub['done'])
+        self.assertEqual(1, res_a['completed'])
+        self.assertTrue(res_a['errors'])
+        self.assertIn('pasta da origem mudou', res_a['errors'][0])
+        self.assertEqual('other_drive', self.drive.items['sd_second']['driveId'])
+        self.assertEqual(['sd_eventos'], self.drive.items['sd_second']['parents'])
+        self.assertFalse(
+            any(s['shortcutDetails']['targetId'] == 'sd_second' for s in self.shortcuts())
+        )
+
+        # Caso B: subpasta volta para Selecionada, mas e movida para fora DEPOIS do atalho criado
+        # e ANTES de enviar a movimentacao -> bloqueia o movimento (sem move_attempted).
+        self.drive.items['sd_eventos']['parents'] = ['sd_movendo']
+        plan_b = self.engine.scan('sd_movendo', 'destination', create_shortcuts=True)
+        real_create = self.drive.create
+        moved_after_sc = {'done': False}
+
+        def move_sub_after_shortcut(body, **kwargs):
+            req = real_create(body, **kwargs)
+            if body.get('mimeType') == SHORTCUT and not moved_after_sc['done']:
+                def perform(r):
+                    res = req.execute()
+                    moved_after_sc['done'] = True
+                    self.drive.items['sd_eventos']['parents'] = ['sd_outside']
+                    return res
+                return Request(perform)
+            return req
+
+        with patch.object(self.drive, 'create', side_effect=move_sub_after_shortcut):
+            res_b = self.execute(plan_b, ['sd_second'])
+        self.assertTrue(moved_after_sc['done'])
+        self.assertEqual(0, res_b['completed'])
+        self.assertTrue(res_b['errors'])
+        self.assertIn('pasta da origem mudou', res_b['errors'][0])
+        self.assertEqual('other_drive', self.drive.items['sd_second']['driveId'])
+        reloaded_b = next(r for r in self.load(plan_b)['items'] if r['source']['id'] == 'sd_second')
+        self.assertFalse(reloaded_b.get('move_attempted'))
+
+        # Caso C (modo sem atalhos): subpasta movida durante prepare_update_request -> bloqueia envio
+        self.drive.items['sd_eventos']['parents'] = ['sd_movendo']
+        plan_c = self.engine.scan('sd_movendo', 'destination', create_shortcuts=False)
+        real_prepare = self.engine.api.prepare_update_request
+
+        def move_sub_during_prepare(item, **kwargs):
+            req = real_prepare(item, **kwargs)
+            if item['id'] == 'sd_second':
+                self.drive.items['sd_eventos']['parents'] = ['sd_outside']
+            return req
+
+        with patch.object(self.engine.api, 'prepare_update_request', side_effect=move_sub_during_prepare):
+            res_c = self.execute(plan_c, ['sd_second'])
+        self.assertEqual(0, res_c['completed'])
+        self.assertTrue(res_c['errors'])
+        self.assertIn('pasta da origem mudou', res_c['errors'][0])
+        self.assertEqual('other_drive', self.drive.items['sd_second']['driveId'])
+        reloaded_c = next(r for r in self.load(plan_c)['items'] if r['source']['id'] == 'sd_second')
+        self.assertFalse(reloaded_c.get('move_attempted'))
+
+    def test_unreadable_folder_can_list_children_false_blocks_root_and_flags_incomplete_branch(self):
+        self.drive.folder('other_drive', 'BancoImagens_Apoio', None, 'other_drive')
+        self.drive.folder('sd_blocked_root', 'RaizSemLista', 'other_drive', 'other_drive', can_list=False)
+        with self.assertRaisesRegex(ValueError, 'canListChildren'):
+            self.engine.scan('sd_blocked_root', 'destination')
+
+        self.drive.folder('sd_movendo', 'Movendo', 'other_drive', 'other_drive', can_list=True)
+        self.drive.folder('sd_restricted', 'AcessoLimitado', 'sd_movendo', 'other_drive', can_list=False)
+        self.drive.photo('sd_visible', 'visivel.jpg', 'sd_movendo', md5='4' * 32)
+        self.drive.photo('sd_hidden', 'oculta.jpg', 'sd_restricted', md5='5' * 32)
+
+        self.drive.reads.clear()
+        plan = self.engine.scan('sd_movendo', 'destination', create_shortcuts=False)
+        self.assertEqual(['sd_visible'], [r['source']['id'] for r in plan['items']])
+        self.assertEqual(1, len(plan['incomplete_folders']))
+        self.assertEqual('sd_restricted', plan['incomplete_folders'][0]['id'])
+        self.assertIn('canListChildren', plan['incomplete_folders'][0]['reason'])
+        # Nao deve listar a subpasta sem canListChildren
+        self.assertFalse(any(r[0] == 'list' and "'sd_restricted' in parents" in r[1] for r in self.drive.reads))
+
+    def test_subfolder_moved_during_create_verified_lookup_blocks_shortcut_creation(self):
+        self.drive.folder('other_drive', 'BancoImagens_Apoio', None, 'other_drive')
+        self.drive.folder('sd_movendo', 'Selecionada', 'other_drive', 'other_drive')
+        self.drive.folder('sd_outside', 'ForaDaSelecao', 'other_drive', 'other_drive')
+        self.drive.folder('sd_eventos', 'Eventos', 'sd_movendo', 'other_drive')
+        self.drive.photo('sd_p1', 'foto_evento.jpg', 'sd_eventos', md5='7' * 32)
+
+        plan = self.engine.scan('sd_movendo', 'destination', create_shortcuts=True)
+        real_list = self.drive.list
+        triggered = {'done': False}
+
+        def move_sub_during_shortcut_lookup(q, **kwargs):
+            req = real_list(q, **kwargs)
+            if "'sd_eventos' in parents" in q and MARKER in q and not triggered['done']:
+                def perform(r):
+                    res = req.execute()
+                    triggered['done'] = True
+                    self.drive.items['sd_eventos']['parents'] = ['sd_outside']
+                    return res
+                return Request(perform)
+            return req
+
+        with patch.object(self.drive, 'list', side_effect=move_sub_during_shortcut_lookup):
+            res = self.execute(plan, ['sd_p1'])
+
+        self.assertTrue(triggered['done'])
+        self.assertEqual(0, res['completed'])
+        self.assertTrue(res['errors'])
+        self.assertIn('pasta da origem mudou', res['errors'][0])
+        self.assertEqual([], self.shortcuts())
+        self.assertEqual('other_drive', self.drive.items['sd_p1']['driveId'])
+        self.assertEqual(['sd_eventos'], self.drive.items['sd_p1']['parents'])
+        # Nao deve deixar objeto 'creating' pendente no diario
+        journal = MigrationJournal(self.db)
+        try:
+            key = self.engine.key('shortcut', 'sd_p1', 'sd_eventos', 'sd_p1')
+            self.assertIsNone(journal.object(key))
+        finally:
+            journal.close()
+
 
 class MigrationDialogTests(unittest.TestCase):
     @classmethod
@@ -1115,6 +1375,16 @@ class MigrationDialogTests(unittest.TestCase):
         self.assertFalse(self.dialog.create_shortcuts.isChecked())
         self.assertIn('SEM atalhos na origem', self.dialog.status.text())
         self.assertTrue(self.dialog.execute.isEnabled())
+
+    def test_dialog_displays_incomplete_branch_warning_for_unreadable_subfolder(self):
+        self.fx.drive.folder('other_drive', 'BancoImagens_Apoio', None, 'other_drive')
+        self.fx.drive.folder('sd_movendo', 'Movendo', 'other_drive', 'other_drive', can_list=True)
+        self.fx.drive.folder('sd_restrita', 'Restrita', 'sd_movendo', 'other_drive', can_list=False)
+        self.fx.drive.photo('sd_vis', 'visivel.jpg', 'sd_movendo', md5='6' * 32)
+        plan = self.fx.engine.scan('sd_movendo', 'destination', create_shortcuts=False)
+        self.dialog._set_plan(plan)
+        self.assertIn('ramo incompleto', self.dialog.status.text())
+        self.assertIn('Restrita', self.dialog.details.toPlainText())
 
 
 if __name__ == '__main__':

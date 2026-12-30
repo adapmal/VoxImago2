@@ -79,6 +79,17 @@ def unchanged_file(before, after, *, check_version=True):
     return all(before.get(k) == after.get(k) for k in fields)
 
 
+def _can_move_from_source(item, source_drive):
+    caps = item.get('capabilities') or {}
+    if source_drive is None:
+        return bool(caps.get('canMoveItemIntoTeamDrive') or caps.get('canMoveItemOutOfDrive'))
+    if not caps.get('canMoveItemOutOfDrive'):
+        return False
+    if 'canMoveItemOutOfTeamDrive' in caps and not caps.get('canMoveItemOutOfTeamDrive'):
+        return False
+    return True
+
+
 class MigrationAPI(DriveCatalog):
     def get(self, fid):
         headers = {}
@@ -497,19 +508,49 @@ class ShortcutMigration:
         )
         return bool(own_root.get('id') and own_root.get('id') == source['id'])
 
+    @staticmethod
+    def _source_drive_for(plan):
+        return plan.get('source_drive', (plan.get('source') or {}).get('driveId'))
+
+    def _validate_source_folder(self, fid, *, writable=False):
+        item = self.api.get(fid)
+        if item.get('trashed') or item.get('mimeType') != FOLDER_MIME:
+            raise ValueError('O destino/origem não é uma pasta ativa: ' + fid)
+        source_drive = item.get('driveId')
+        if source_drive in (self.bank, self.archive_drive):
+            raise ValueError(
+                'A origem não pode estar no Banco de Imagens nem em _TestesBanco: '
+                + item.get('name', fid)
+            )
+        if source_drive is None:
+            if self._is_own_my_drive_root(item):
+                raise ValueError('Escolha uma pasta dentro de Meu Drive, não sua raiz.')
+        elif item['id'] == source_drive or not item.get('parents'):
+            raise ValueError(
+                'Escolha uma pasta dentro do Drive compartilhado de origem, nunca a raiz do Drive inteiro.'
+            )
+        if not (item.get('capabilities') or {}).get('canListChildren'):
+            raise ValueError(
+                'Sem confirmação de permissão para listar o conteúdo da pasta de origem '
+                '(canListChildren != True): ' + item.get('name', fid)
+            )
+        if writable and not item.get('capabilities', {}).get('canAddChildren'):
+            raise ValueError('Sem permissão para criar arquivos nesta pasta: ' + item['name'])
+        return item
+
     def scan(self, source, destination, *, create_shortcuts=True):
         create_shortcuts = bool(create_shortcuts)
         source_id = folder_id(source, 'Origem')
         destination_id = folder_id(destination, 'Destino')
-        source = self.folder(source_id, writable=create_shortcuts)
-        if self._is_own_my_drive_root(source):
-            raise ValueError('Escolha uma pasta dentro de Meu Drive, não sua raiz.')
+        source = self._validate_source_folder(source_id, writable=create_shortcuts)
+        source_drive = source.get('driveId')
         destination = self.folder(destination_id, self.bank, writable=True)
         self.folder(self.archive_drive, self.archive_drive, writable=True)
         plan = dict(id=uuid.uuid4().hex, source=source, destination=destination,
+                    source_drive=source_drive,
                     bank=self.bank, archive_drive=self.archive_drive,
                     create_shortcuts=create_shortcuts,
-                    folders=[], items=[], skipped_shortcuts=0)
+                    folders=[], incomplete_folders=[], items=[], skipped_shortcuts=0)
         self.progress(-1, 'Lendo hashes de todo o Banco de Imagens (somente metadados)...')
         hashes = defaultdict(list)
         for i, item in enumerate(self.api.listing('trashed = false', self.bank), 1):
@@ -525,13 +566,22 @@ class ShortcutMigration:
             if directory['id'] in visited:
                 raise ValueError('Pasta repetida na origem; análise interrompida.')
             visited.add(directory['id'])
-            if directory.get('driveId') or directory.get('trashed'):
+            if directory.get('driveId') != source_drive or directory.get('trashed'):
                 raise ValueError('A origem mudou de Drive durante a análise.')
             plan['folders'].append(dict(meta=directory, parts=parts))
-            children = self.api.children_of(directory['id'])
+            if not (directory.get('capabilities') or {}).get('canListChildren'):
+                plan['incomplete_folders'].append({
+                    'id': directory['id'],
+                    'name': directory.get('name', directory['id']),
+                    'parts': list(parts),
+                    'reason': 'Sem confirmação de permissão para listar o conteúdo (canListChildren != True); ramo incompleto.',
+                })
+                self.progress(-1, f'Origem: {len(visited):,} pastas; {len(plan["items"]):,} arquivos analisados...')
+                continue
+            children = self.api.children_of(directory['id'], source_drive)
             subfolders = []
             for item in sorted(children, key=lambda v: (v.get('name', '').casefold(), v['id'])):
-                if item.get('parents') != [directory['id']]:
+                if item.get('parents') != [directory['id']] or item.get('driveId') != source_drive:
                     raise ValueError('Hierarquia da origem mudou durante a análise.')
                 if item['mimeType'] == SHORTCUT:
                     plan['skipped_shortcuts'] += 1
@@ -545,8 +595,13 @@ class ShortcutMigration:
                     row['error'] = 'Sem MD5/tamanho verificável; não será movido nem baixado.'
                 elif create_shortcuts and not directory.get('capabilities', {}).get('canAddChildren'):
                     row['error'] = 'Sem permissão para criar atalho na pasta de origem.'
-                elif not item.get('capabilities', {}).get('canMoveItemIntoTeamDrive'):
-                    row['error'] = 'Sem permissão para mover este arquivo para um Drive compartilhado.'
+                elif not _can_move_from_source(item, source_drive):
+                    row['error'] = (
+                        'Sem permissão para mover este arquivo para outro Drive compartilhado '
+                        '(requer Administrador na origem).'
+                        if source_drive is not None else
+                        'Sem permissão para mover este arquivo para um Drive compartilhado.'
+                    )
                 else:
                     candidates = hashes.get(fingerprint(item), [])
                     if any(not same_content(item, other) for other in candidates):
@@ -646,7 +701,7 @@ class ShortcutMigration:
     def key(*parts):
         return hashlib.sha256('\0'.join(parts).encode()).hexdigest()
 
-    def create_verified(self, journal, key, body, drive):
+    def create_verified(self, journal, key, body, drive, *, pre_create_check=None):
         """Intento durável + propriedade remota. Timeout nunca provoca criação cega."""
         parent = body['parents'][0]
         query = (f"'{escape_query(parent)}' in parents and trashed = false and "
@@ -667,6 +722,8 @@ class ShortcutMigration:
             obj = self.api.get(recorded[1])
         else:
             self.check_cancelled()
+            if pre_create_check is not None:
+                pre_create_check()
             body = dict(body, appProperties={MARKER: key})
             # Construir o HttpRequest não envia a requisição. Se falhar aqui,
             # não há operação remota incerta para registrar no diário.
@@ -756,6 +813,9 @@ class ShortcutMigration:
 
     def verify_source_tree(self, plan, rows=None):
         create_shortcuts = bool(plan.get('create_shortcuts', True))
+        source_drive = self._source_drive_for(plan)
+        if source_drive in (self.bank, self.archive_drive):
+            raise ValueError('A origem não pode estar no Banco de Imagens nem em _TestesBanco.')
         if rows is None:
             writable_ids = {f['meta']['id'] for f in plan['folders']} if create_shortcuts else set()
             tree_folders = plan['folders']
@@ -766,7 +826,9 @@ class ShortcutMigration:
         for folder in tree_folders:
             self.check_cancelled()
             expected = folder['meta']
-            fresh = self.folder(expected['id'], writable=expected['id'] in writable_ids)
+            fresh = self.folder(expected['id'], source_drive, writable=expected['id'] in writable_ids)
+            if source_drive is not None and (fresh['id'] == source_drive or not fresh.get('parents')):
+                raise ValueError('A raiz de um Drive compartilhado nunca pode ser usada como origem.')
             if fresh['name'] != expected['name'] or (fresh.get('parents') or []) != (expected.get('parents') or []):
                 raise ValueError('Uma pasta da origem mudou desde a análise; faça nova análise.')
 
@@ -796,6 +858,8 @@ class ShortcutMigration:
                     raise ValueError('Revisão antiga sem prévia de nomes finais. Faça uma nova análise antes de executar.')
                 if plan['bank'] != self.bank or plan['archive_drive'] != self.archive_drive:
                     raise ValueError('Os Drives configurados mudaram desde a análise.')
+                if self._source_drive_for(plan) in (self.bank, self.archive_drive):
+                    raise ValueError('A origem não pode estar no Banco de Imagens nem em _TestesBanco.')
                 selected = set(selected)
                 rows = [r for r in plan['items'] if r['source']['id'] in selected and r['state'] not in ('completed', 'blocked')]
                 if not rows:
@@ -861,6 +925,7 @@ class ShortcutMigration:
 
     def execute_one(self, plan, row, folders, archive, journal, current_hashes=None):
         create_shortcuts = bool(plan.get('create_shortcuts', True))
+        source_drive = self._source_drive_for(plan)
         original = row['source']
         source_parent = original['parents'][0]
         dest_parent = archive if row['action'] == 'duplicate' else folders[source_parent]
@@ -890,9 +955,9 @@ class ShortcutMigration:
         else:
             target = fresh
         if not moved_already:
-            if not fresh.get('capabilities', {}).get('canMoveItemIntoTeamDrive'):
+            if not _can_move_from_source(fresh, source_drive):
                 raise ValueError('Permissão de movimentação indisponível.')
-            self.folder(source_parent, writable=create_shortcuts)
+            self.verify_source_tree(plan, [row])
             self.folder(dest_parent, dest_drive, writable=True)
             names = self.destination_names(dest_parent, dest_drive, refresh=True)
             if not row.get('destination_name'):
@@ -906,6 +971,8 @@ class ShortcutMigration:
             )
             if not row.get('destination_name') or fresh.get('name') != row['destination_name'] or unrecorded_external:
                 raise ValueError('Movimentação externa não registrada. Reanalise este arquivo.')
+            if create_shortcuts:
+                self.verify_source_tree(plan, [row])
         row['destination_parent'] = dest_parent
         shortcut = None
         if create_shortcuts:
@@ -913,11 +980,15 @@ class ShortcutMigration:
             shortcut_body = dict(name=original['name'], mimeType=SHORTCUT, parents=[source_parent],
                                  shortcutDetails={'targetId': row['target_id']})
             journal.item(plan['id'], row, 'preparing')
-            shortcut = self.create_verified(journal, shortcut_key, shortcut_body, None)
+            shortcut = self.create_verified(
+                journal, shortcut_key, shortcut_body, source_drive,
+                pre_create_check=lambda: self.verify_source_tree(plan, [row]),
+            )
             row['shortcut_id'] = shortcut['id']
             journal.item(plan['id'], row, 'shortcut_confirmed')
             self.check_cancelled()
             if not moved_already:
+                self.verify_source_tree(plan, [row])
                 current = self.api.get(original['id'])
                 if not unchanged_file(fresh, current, check_version=False):
                     raise ValueError('Arquivo mudou após a criação do atalho. Movimento bloqueado.')
@@ -944,6 +1015,7 @@ class ShortcutMigration:
         if create_shortcuts:
             shortcut_after = self.api.get(shortcut['id'])
             if (shortcut_after.get('trashed') or shortcut_after.get('mimeType') != SHORTCUT
+                    or shortcut_after.get('driveId') != source_drive
                     or shortcut_after.get('parents') != [source_parent]
                     or shortcut_after.get('name') != original['name']
                     or shortcut_after.get('shortcutDetails', {}).get('targetId') != row['target_id']):
@@ -968,8 +1040,9 @@ class ShortcutMigration:
                 removeParents=source_parent,
                 body={'name': row['destination_name']},
             )
-            # 2. Reconfirmar a cópia preservada no Banco imediatamente antes do envio
-            #    (em ambos os modos, após todas as consultas preparatórias e o ETag).
+            # 2. Reconfirmar a cadeia de pastas até a origem aprovada e a cópia preservada
+            #    no Banco imediatamente antes do envio (após as consultas preparatórias e ETag).
+            self.verify_source_tree(plan, [row])
             if row['action'] == 'duplicate':
                 again = self.api.get(target['id'])
                 if again.get('driveId') != self.bank or again.get('trashed') or not same_content(move_source, again):
